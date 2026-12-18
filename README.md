@@ -4,6 +4,8 @@ One battery icon in the Omarchy bar that does the job of two: Omarchy's Power
 panel, plus a power plan for the idle timers, the lid and the power profile,
 set separately for **on battery** and **plugged in**, the way Windows does it.
 
+<img src="preview.png" alt="The Omapowerplan panel: battery, power profile, history, battery saver, the power plan per power source, and the low-battery rules" width="400">
+
 - **Battery:** the header, charge bar, stats, 24-hour history and charge limit,
   as in Omarchy's own Power panel. The **Battery saver** switch says what it
   does on your laptop, which depends on the hardware:
@@ -90,7 +92,10 @@ omarchy bar put olandese.omapowerplan --section right
 
 Then remove the Power and Sandman widgets from the bar (Setup › Bar).
 
-Nothing else has to be installed by hand; for hibernation, see below.
+Made and tested on Omarchy 4.6. Nothing else has to be installed by hand:
+what it uses comes with Omarchy (Python 3, UPower, power-profiles-daemon,
+systemd-logind, Hyprland, and polkit's `pkexec` for the one root step of
+setting up hibernation). For hibernation itself, see below.
 
 If `~/.config/omarchy/omapowerplan.json` does not exist yet, Omapowerplan starts from
 Sandman's `~/.config/omarchy/sandman.json`, so your timers carry over. Your
