@@ -1,0 +1,239 @@
+# Omapowerplan
+
+One battery icon in the Omarchy bar that does the job of two: Omarchy's Power
+panel, plus a power plan for the idle timers, the lid and the power profile,
+set separately for **on battery** and **plugged in**, the way Windows does it.
+
+- **Battery:** the header, charge bar, stats, 24-hour history and charge limit,
+  as in Omarchy's own Power panel. The **Battery saver** switch says what it
+  does on your laptop, which depends on the hardware:
+  - **A percentage limit** Omarchy can read: "Charge to only 80%", with a line
+    for what On, Off and "Top up to 100% once" do.
+  - **Only a firmware charge mode** (UPower's "firmware" mode, no percentage
+    visible): the switch is called a battery-saving charge mode, and says that
+    the firmware decides how the battery charges.
+  - **A percentage limit only the kernel shows** (ThinkPads with
+    `charge_stop_threshold`): Omarchy's switch does not control it, so the
+    panel shows the limit instead of the switch ("The laptop's firmware stops
+    charging at 80%"), marks it on the charge bar, counts **Time to 80%**
+    while charging, and says **Holding at 80%** once there. If the firmware
+    mode behind Omarchy's switch is on, the switch stays, so it can be turned
+    off.
+- **Power profile:** a quick picker to change the profile for now. It
+  leaves the plan alone: the plan takes over again when you plug in or unplug,
+  and until then the panel says which profile the plan uses. Middle-click the bar icon
+  to step through the profiles without opening the panel; right-click shows
+  or hides the percentage.
+- **Power plan:** a grid with a column per power source, **On battery** and
+  **Plugged in**, like Windows' power settings. Its rows are Power profile,
+  Screensaver, Displays off, Lock, Sleep, Hibernate and Lid closed.
+  - Every cell shows what applies on that source. A computer without a battery
+    gets a single column.
+  - **Custom…** turns the cell into a text box: type the time (`45` is
+    minutes; `1:30`, `1h30`, `90m` and `30s` work too), Enter sets it, Esc or a
+    click elsewhere leaves the cell as it was.
+  - **Displays off** offers only the times before the lock screen turns the
+    displays off itself: Omarchy's lock does that 5 seconds after locking, and
+    Lock Screen Explorer after its own delay. Past that, the cell reads **With
+    the lock (…)** and names when they go off.
+  - **Lid closed** can be left to Omarchy, and the cell then says what Omarchy
+    does on that source, read from logind's `HandleLidSwitch` settings: on a
+    stock Omarchy 4.6 laptop **Omarchy: sleep** on battery and **Omarchy: lock
+    only** plugged in (Omarchy locks first, unless passwordless login is on).
+    The other choices (Sleep, Hibernate, Displays off, Nothing) are Omapowerplan's
+    own.
+  - Docked with an external screen, the **Plugged in** choice applies too, as
+    in Windows: Omarchy's choice, Nothing and Displays off leave clamshell mode
+    (only the laptop screen goes off), while Sleep and Hibernate still act. A
+    line under the grid says which, in the warning colour for the second.
+  - The column for the source in use has its heading in bold, and a line
+    under the grid shows what applies right now.
+  - When you plug in or unplug, the timers switch over at once.
+- **When the battery is low:** choose a level and what happens there.
+  - Low battery (5–80%) can do nothing, notify you, switch to Power-saver, or
+    both.
+  - Critical battery (3–30%) can do nothing, notify you, sleep, hibernate or
+    shut down.
+
+## Thanks
+
+Omapowerplan is built on other people's work:
+
+- **[Sandman](https://github.com/lgse/sandman)** by Pierre Berube is where the
+  idle engine comes from: the timers, the lid handling, the sleep-inhibitor
+  check, the hibernate helper and the bridge for replacement bars. Omapowerplan adds
+  the per-source plan, the power profiles and the low-battery rules.
+- **[Omarchy](https://github.com/omacom/omarchy)** by David Heinemeier Hansson
+  supplies the battery half of the panel and its translations: the panel is
+  Omarchy's Power panel.
+
+Both are MIT licensed; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Install
+
+```sh
+omarchy plugin add https://github.com/olandese/omapowerplan.git --enable
+```
+
+Omapowerplan replaces two widgets, and running it beside either of them makes them
+fight over the same settings:
+
+- **Sandman** (`lgse.sandman`): both run the idle timers and the lid.
+- Omarchy's **Power** widget (`omarchy.power`): both show the battery.
+
+Disable Sandman, then put Omapowerplan on the bar where the Power widget was:
+
+```sh
+omarchy plugin disable lgse.sandman
+omarchy bar put olandese.omapowerplan --section right
+```
+
+Then remove the Power and Sandman widgets from the bar (Setup › Bar).
+
+Nothing else has to be installed by hand; for hibernation, see below.
+
+If `~/.config/omarchy/omapowerplan.json` does not exist yet, Omapowerplan starts from
+Sandman's `~/.config/omarchy/sandman.json`, so your timers carry over. Your
+power profiles carry over too, since Omapowerplan uses the ones Omarchy already
+keeps per source.
+
+## How it works
+
+- **Settings:** stored in `~/.config/omarchy/omapowerplan.json`.
+  - The top-level values apply on both sources.
+  - `ac` and `battery` hold only the settings that differ on that source. A
+    value set the same on both is stored once, at the top level.
+  - `lowBattery` and `criticalBattery` hold the two rules.
+- **Screensaver and Lock:** these are Omarchy's own timers. Omapowerplan writes the
+  values for the source in use to `~/.config/omarchy/shell.json`, and rewrites
+  them when the source changes.
+- **Displays off, Sleep, Hibernate and Lid:** Omapowerplan runs these itself, as
+  Sandman does.
+  - Sleep backs off while a program holds a sleep inhibitor
+    (`systemd-inhibit --list`).
+  - Omarchy's Stay Awake pauses the timers.
+- **Hibernate:** see [Hibernation](#hibernation).
+- **Lid:** the lid-close override in `~/.config/hypr/bindings.lua` is installed
+  while any column picks an action Omapowerplan handles. If Sandman left its own
+  block there, Omapowerplan replaces it.
+- **Power profiles:** these are Omarchy's: it keeps one per source in
+  `~/.local/state/omarchy/powerprofiles/` and switches when you plug in or
+  unplug. Picking a profile in the plan for the source in use applies it at
+  once; the quick picker only switches, without saving.
+- **Power source:** UPower's, with one check of its own. Some firmware never
+  tells UPower that the charger was pulled while the computer was asleep, so
+  it keeps saying "plugged in". While the battery discharges and UPower says
+  plugged in, Omapowerplan asks the kernel (`/sys/class/power_supply`) every 30
+  seconds and, when no charger is online, uses the battery plan and switches
+  to the battery's profile itself.
+- **Low battery:** each rule acts once per discharge, and plugging in resets
+  it. The critical rule acts only when the level drops past it, never at
+  startup.
+  - **Switch to Power-saver** lasts until you plug in, when Omarchy switches to
+    the Plugged in profile.
+  - Omarchy's own warning at 10% and UPower's last-resort action at 2% stay as
+    they are.
+
+## Hibernation
+
+Hibernating saves the session to disk and powers off, so a sleeping laptop
+cannot lose your work when its battery runs out.
+
+**The computer has to be set up for it first.** Omarchy does that with
+`omarchy-hibernation-setup`: a swap file the size of your RAM on the boot drive,
+the resume settings, a new boot image, and a restart. When hibernation is not
+set up, the Hibernate row says so and **Set up…** runs Omarchy's setup in a
+terminal. The row also says when it cannot work:
+
+- while Secure Boot is on, as the kernel's lockdown refuses to hibernate;
+- on hardware the kernel or Omarchy does not support, such as Apple Silicon;
+- when Omarchy has turned sleep off on the computer.
+
+Test it once from Omarchy's menu (System › Hibernate) before relying on it.
+Some graphics drivers fail to resume.
+
+**The choices On battery** (or in the single column, without a battery):
+
+- **Off:** going to sleep is a plain suspend.
+- **Low battery** (laptops): sleep is systemd's suspend-then-hibernate with no
+  delay, so systemd hibernates once the battery runs low. This needs no system
+  setting and no password, and it is the choice to make if you only want
+  protection from a flat battery.
+- **A delay** (30 minutes to 8 hours): hibernate after that long asleep, or
+  sooner if the battery runs low. The delay is one systemd setting for the
+  whole system (`/etc/systemd/sleep.conf.d/90-omapowerplan.conf`). Writing it needs
+  your password, and Omapowerplan asks when you pick a delay.
+
+This choice is one setting for the whole system, so **Plugged in** can only
+follow it or turn it off:
+
+- **Like on battery** hibernates the same way while the charger is in.
+- **Off** does not hibernate while the charger is in. Omapowerplan
+  still sleeps with suspend-then-hibernate, but tells systemd to start counting
+  only once the charger is removed (`HibernateOnACPower=no`). A laptop unplugged
+  while asleep then still hibernates instead of running flat.
+
+The first time a delay is written, the same password prompt also installs
+Omapowerplan's small root helper at
+`/usr/local/libexec/omapowerplan-configure-hibernate`. Later changes run that
+root-owned copy, and an update of the plugin's helper reinstalls it.
+
+**When the system's settings differ from the plan, the panel says so:**
+
+- A delay was never applied, or the password prompt was cancelled: **Apply…**
+  writes it.
+- Sandman's `/etc/systemd/sleep.conf.d/90-sandman.conf` is still there: it
+  sorts after Omapowerplan's file, so it would win. **Apply…** removes it.
+- Another file sets its own delay where Omapowerplan's cannot win: the panel names
+  it, and you decide what to do with it.
+
+The low and critical battery rules act only while the computer is awake;
+**Low battery** or a delay covers the time it sleeps, for every sleep Omapowerplan
+starts (the Sleep timer, Lid closed: Sleep, a critical-battery Sleep). A lid
+close left to Omarchy (**Omarchy: sleep**) is logind's plain suspend, and so is Suspend from
+Omarchy's menu. The panel says under the rules whether sleep is covered, and
+what UPower does on its own: its level and action are read from
+`/etc/UPower/UPower.conf` and its drop-ins.
+
+## Command line
+
+Omapowerplan answers on the shell's IPC target `olandese.omapowerplan`:
+
+```sh
+omarchy-shell olandese.omapowerplan status
+omarchy-shell olandese.omapowerplan set sleep 900 battery          # seconds; source default, ac or battery
+omarchy-shell olandese.omapowerplan set lid display default
+omarchy-shell olandese.omapowerplan inherit sleep battery          # follow the top-level value again
+omarchy-shell olandese.omapowerplan setPowerProfile battery power-saver
+omarchy-shell olandese.omapowerplan setBatteryRule low 20 saver    # -1 or "" keeps that part
+omarchy-shell olandese.omapowerplan set hibernate low-battery default
+omarchy-shell olandese.omapowerplan applyHibernate                 # write systemd's setting (asks for the password)
+omarchy-shell olandese.omapowerplan setUpHibernation               # Omarchy's hibernation setup, in a terminal
+omarchy-shell olandese.omapowerplan refresh
+```
+
+The panel itself is `olandese.omapowerplan.panel` (`toggle`, `open`, `close`).
+
+## Removing it
+
+Before removing Omapowerplan, set Lid closed back to Omarchy's own choice (the one
+that starts with **Omarchy:**) in every column.
+That removes the block it added to `~/.config/hypr/bindings.lua`. Otherwise,
+delete the lines between `-- BEGIN Omapowerplan lid action override` and
+`-- END Omapowerplan lid action override` yourself.
+
+The screensaver and lock values stay in `shell.json`. **Off** is stored there
+as a seven-day timeout, so turn them back on first if you set them Off.
+
+If you set a hibernate delay, set Hibernate to Off or Low battery first. That
+removes `/etc/systemd/sleep.conf.d/90-omapowerplan.conf`. The helper at
+`/usr/local/libexec/omapowerplan-configure-hibernate` can then be deleted with
+`sudo rm`.
+
+## Development
+
+```sh
+npm test        # node --test test/ && python3 -m unittest discover -s test -p 'test_*.py'
+omarchy plugin validate .
+omarchy agent look plugin .
+```

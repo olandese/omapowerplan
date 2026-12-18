@@ -1,0 +1,1019 @@
+import QtQuick
+import Quickshell
+import Quickshell.Hyprland
+import Quickshell.Io
+import Quickshell.Services.UPower
+import Quickshell.Wayland
+import "Model.js" as Model
+import "bridge" as OmapowerplanBridge
+
+// Omapowerplan's engine. The idle cycle (screensaver grace, displays off, sleep,
+// Stay Awake, the lock probe) is Sandman's by Pierre Berube (MIT, see
+// THIRD_PARTY_NOTICES.md). Omapowerplan adds the per-power-source plan, a power
+// profile per source and the low and critical battery rules.
+Item {
+  id: root
+
+  property var shell: null
+  property var configState: Model.parseConfig("{}")
+  property bool configLoaded: false
+  property bool saving: false
+  property string lastError: ""
+  property string hibernateDiagnostic: ""
+  property bool suspendPending: false
+  // Why hibernation is unavailable ("not-set-up", "secure-boot", "unsupported",
+  // "sleep-disabled", "blocked"), and whether Omarchy can set it up here.
+  property string hibernateReason: "unknown"
+  property bool hibernateSetupAvailable: false
+  property bool hibernateSetupStarted: false
+  // systemd's sleep settings against the plan (omapowerplan.py hibernate-check).
+  property var sleepConfigStatus: null
+  property bool sleepCheckPending: false
+  property bool applySleepConfigWanted: false
+  property bool applyingSleepConfig: false
+  property bool currentHelperCheck: false
+  property bool displaysOff: false
+  property bool idleCycleRunning: false
+  property bool idleMonitorRearming: false
+  property var screensaverWindows: ({})
+  property int screensaverWindowCount: 0
+  property bool stayAwake: false
+  property bool stayAwakeStateLoaded: false
+  property var helperQueue: []
+  // One engine per shell. A bar can start a second copy of this service (Omacale
+  // does when its widget asks before the shell's copy has loaded); a copy that
+  // finds the engine taken stays idle: no idle cycle, lid inhibitor, battery
+  // rules, writes or IPC, and takes over only if the engine goes away.
+  readonly property bool engine: OmapowerplanBridge.Bridge.service === root
+  property bool engineStarted: false
+
+  readonly property string home: Quickshell.env("HOME")
+  readonly property string configPath: home + "/.config/omarchy/omapowerplan.json"
+  // Omarchy's Stay Awake toggle (and clones of its idle service) persist the
+  // mode as this flag file; it is the shared contract between idle services.
+  readonly property string stayAwakeStateDir: home + "/.local/state/omarchy/indicators"
+  readonly property string stayAwakeStatePath: stayAwakeStateDir + "/stay-awake"
+  readonly property string screensaverClass: "org.omarchy.screensaver"
+
+  // ---------- Power source and the plan in effect ----------
+  readonly property bool batteryPresent: {
+    var device = UPower.displayDevice
+    return !!(device && device.isPresent)
+  }
+  // UPower learns about a charger only from the kernel's change events, and
+  // some firmware sends none: a laptop that wakes up after its charger was
+  // pulled while asleep can stay "plugged in" until the next plug. So while
+  // the battery discharges and UPower still says plugged in, the kernel's
+  // power supplies are asked directly (omapowerplan.py line-power).
+  readonly property bool upowerOnBattery: batteryPresent && UPower.onBattery
+  readonly property bool batteryDischarging: batteryPresent
+    && UPower.displayDevice.state === UPowerDeviceState.Discharging
+  readonly property bool sourceInDoubt: batteryDischarging && !upowerOnBattery
+  property bool chargerGone: false
+  readonly property bool onBattery: upowerOnBattery || (sourceInDoubt && chargerGone)
+  readonly property string powerSource: onBattery ? "battery" : "ac"
+  readonly property var effective: Model.effectiveConfig(configState, powerSource)
+  readonly property int screensaverSeconds: Model.normalizedSeconds(effective.screensaver, 150, true)
+  readonly property int displaySeconds: Model.normalizedSeconds(effective.display, 0, true)
+  readonly property int lockSeconds: Model.normalizedSeconds(effective.lock, 300, true)
+  readonly property int sleepSeconds: Model.normalizedSeconds(effective.sleep, 0, true)
+  readonly property string lidAction: Model.normalizedLidAction(effective.lid)
+
+  // Omarchy lets a plugin look up only its own service, never the lock, so the
+  // lock state comes from Omarchy's public CLI (lockProbe below): read fresh
+  // whenever the cycle has to decide whether the user returned, and polled
+  // while a cycle runs locked, so an unlock still ends it.
+  property bool sessionLocked: false
+  property bool cancelCheckPending: false
+  readonly property bool lidPresent: lidService.present
+  readonly property bool lidClosed: lidService.closed
+  readonly property string internalDisplay: lidService.internalDisplay
+  readonly property bool hibernateAvailable: lidService.hibernateAvailable
+  readonly property bool suspendThenHibernateAvailable: lidService.suspendThenHibernateAvailable
+  // Whether going to sleep now is suspend-then-hibernate (Model.hibernateAfterSleep).
+  readonly property bool hibernateAfterSleep: suspendThenHibernateAvailable
+    && Model.hibernateAfterSleep(configState, powerSource, batteryPresent)
+  readonly property bool displayEnabled: displaySeconds > 0
+  readonly property bool sleepEnabled: sleepSeconds > 0
+  // The screensaver, display-off, and sleep stages are all self-observed here so
+  // the cycle can survive the screensaver's brief activity blip (see below). The
+  // shared monitor fires at the earliest of the enabled stage boundaries. Stay
+  // Awake pauses the whole cycle, and nothing runs until its state is known.
+  readonly property bool idleAllowed: stayAwakeStateLoaded && !stayAwake
+  readonly property bool cycleEnabled: idleAllowed && (displayEnabled || sleepEnabled)
+  readonly property int firstIdleSeconds: {
+    if (!cycleEnabled) return 1
+    var candidates = []
+    if (screensaverSeconds > 0) candidates.push(screensaverSeconds)
+    if (displayEnabled) candidates.push(displaySeconds)
+    if (sleepEnabled) candidates.push(sleepSeconds)
+    return Math.min.apply(Math, candidates)
+  }
+  readonly property int displayDelaySeconds: displayEnabled ? Math.max(0, displaySeconds - firstIdleSeconds) : 0
+  readonly property int sleepDelaySeconds: sleepEnabled ? Math.max(0, sleepSeconds - firstIdleSeconds) : 0
+  readonly property string helperPath: {
+    var url = String(Qt.resolvedUrl("omapowerplan.py"))
+    return decodeURIComponent(url.indexOf("file://") === 0 ? url.substring(7) : url)
+  }
+  // The hibernate delay is written by a root-owned copy of the plugin's helper.
+  // applySleepConfig() installs that copy, behind the same password prompt,
+  // when it is missing or differs from the plugin's; otherwise pkexec runs the
+  // installed copy, never the user-writable one.
+  readonly property string hibernateHelperPath: "/usr/local/libexec/omapowerplan-configure-hibernate"
+  readonly property string bundledHibernateHelperPath: {
+    var url = String(Qt.resolvedUrl("omapowerplan-configure-hibernate"))
+    return decodeURIComponent(url.indexOf("file://") === 0 ? url.substring(7) : url)
+  }
+
+  // ---------- Power profiles ----------
+  // Omarchy keeps the profile per power source in these files and applies the
+  // right one when the source changes; Omapowerplan only reads and writes them.
+  readonly property string profileStateDir: (Quickshell.env("XDG_STATE_HOME") || home + "/.local/state") + "/omarchy/powerprofiles"
+  property var availableProfiles: []
+  property string storedAcProfile: ""
+  property string storedBatteryProfile: ""
+  // The profile the plan gives the source in use; the panel's quick picker
+  // can override it until the next plug or unplug.
+  readonly property string planProfile: profileFor(powerSource)
+  readonly property bool profileOverridden: availableProfiles.length > 0 && activeProfile !== planProfile
+  readonly property string activeProfile: {
+    switch (PowerProfiles.profile) {
+    case PowerProfile.PowerSaver: return "power-saver"
+    case PowerProfile.Performance: return "performance"
+    default: return "balanced"
+    }
+  }
+  property string profileError: ""
+
+  // ---------- Low and critical battery ----------
+  readonly property int batteryPercent: batteryPresent ? Math.round(UPower.displayDevice.percentage * 100) : -1
+  property int lastBatteryPercent: -1
+  property bool lowFired: false
+  property bool criticalFired: false
+
+  function profileFor(source) {
+    var stored = source === "battery" ? storedBatteryProfile : storedAcProfile
+    if (stored && (availableProfiles.length === 0 || availableProfiles.indexOf(stored) >= 0)) return stored
+    // omarchy-powerprofiles-set falls back the same way.
+    if (source === "ac" && availableProfiles.indexOf("performance") >= 0) return "performance"
+    return "balanced"
+  }
+
+  function setPowerProfile(source, profile) {
+    if (Model.sources.indexOf(source) < 0 || ["power-saver", "balanced", "performance"].indexOf(profile) < 0) return false
+    if (profileProcess.running) return false
+    root.profileError = ""
+    // omarchy-powerprofiles-set switches as it saves, so it is only right for
+    // the source in use; the helper just saves the other one.
+    profileProcess.command = source === root.powerSource
+      ? ["omarchy-powerprofiles-set", source, profile]
+      : ["python3", root.helperPath, "set-power-profile", source, profile]
+    profileProcess.running = true
+    return true
+  }
+
+  // Switch now without saving it for the source (Omarchy saves a profile only
+  // when omarchy-powerprofiles-set is given one): the plan's profile comes
+  // back when the power source changes.
+  function overrideProfile(profile) {
+    if (root.availableProfiles.indexOf(profile) < 0 || profileProcess.running) return false
+    root.profileError = ""
+    profileProcess.command = ["busctl", "set-property", "net.hadess.PowerProfiles", "/net/hadess/PowerProfiles",
+      "net.hadess.PowerProfiles", "ActiveProfile", "s", profile]
+    profileProcess.running = true
+    return true
+  }
+
+  function checkLinePower() {
+    if (!linePowerProcess.running) linePowerProcess.running = true
+  }
+
+  function reloadProfiles() {
+    acProfileFile.reload()
+    batteryProfileFile.reload()
+  }
+
+  function checkBattery() {
+    if (!root.engine || !root.configLoaded || !root.batteryPresent) return
+    var step = Model.batteryStep({
+      onBattery: root.onBattery,
+      percentage: root.batteryPercent,
+      previous: root.lastBatteryPercent,
+      lowFired: root.lowFired,
+      criticalFired: root.criticalFired,
+      low: root.configState.lowBattery,
+      critical: root.configState.criticalBattery
+    })
+    root.lowFired = step.lowFired
+    root.criticalFired = step.criticalFired
+    root.lastBatteryPercent = root.onBattery ? root.batteryPercent : -1
+    if (step.runLow) runBatteryAction("low", root.configState.lowBattery.action)
+    if (step.runCritical) runBatteryAction("critical", root.configState.criticalBattery.action)
+  }
+
+  function runBatteryAction(kind, action) {
+    var level = String(root.batteryPercent) + "%"
+    var steps = []
+    var notify = function(headline, description) {
+      steps.push(["omarchy-notification-send", "--app-name", "Omapowerplan", "-g", "󰂃",
+        "-u", "critical", headline, description])
+    }
+    if (kind === "low") {
+      if (action === "saver" || action === "saver-notify") {
+        steps.push(["busctl", "set-property", "net.hadess.PowerProfiles", "/net/hadess/PowerProfiles",
+          "net.hadess.PowerProfiles", "ActiveProfile", "s", "power-saver"])
+      }
+      if (action === "notify") notify("Battery low", level + " left")
+      if (action === "saver-notify") notify("Battery low", level + " left. Switched to Power saver.")
+    } else {
+      if (action === "notify") notify("Battery critical", level + " left. Plug in now.")
+      if (action === "sleep") {
+        notify("Battery critical", level + " left. Going to sleep.")
+        steps.push(["python3", root.helperPath, "sleep"])
+      }
+      if (action === "hibernate") {
+        notify("Battery critical", level + " left. Hibernating.")
+        steps.push(root.hibernateAvailable ? ["systemctl", "hibernate"] : ["python3", root.helperPath, "sleep"])
+      }
+      if (action === "poweroff") {
+        notify("Battery critical", level + " left. Shutting down.")
+        steps.push(["systemctl", "poweroff"])
+      }
+    }
+    console.info("omapowerplan: " + kind + " battery at " + level + ", action " + action)
+    root.batteryActionQueue = root.batteryActionQueue.concat(steps)
+    pumpBatteryActions()
+  }
+
+  property var batteryActionQueue: []
+  function pumpBatteryActions() {
+    if (batteryActionProcess.running || root.batteryActionQueue.length === 0) return
+    batteryActionProcess.command = root.batteryActionQueue[0]
+    root.batteryActionQueue = root.batteryActionQueue.slice(1)
+    batteryActionProcess.running = true
+  }
+
+  function refreshLockState() {
+    if (!lockProbe.running) lockProbe.running = true
+  }
+
+  function cycleState() {
+    return {
+      cycleRunning: root.idleCycleRunning,
+      idle: idleMonitor.isIdle,
+      sessionLocked: root.sessionLocked,
+      screensaverWindows: root.screensaverWindowCount,
+      graceRunning: screensaverGrace.running || screensaverCloseGrace.running
+    }
+  }
+
+  // Decide on a fresh lock state: input at the lock screen must not end the cycle.
+  function cancelIfUserReturned() {
+    if (!root.idleCycleRunning) return
+    root.cancelCheckPending = true
+    refreshLockState()
+  }
+
+  function finishCancelCheck() {
+    if (!root.cancelCheckPending) return
+    root.cancelCheckPending = false
+    if (Model.shouldCancelCycle(cycleState())) cancelIdleCycle()
+  }
+
+  // Helper runs are queued: a plug or unplug can arrive while a setting saves.
+  // checkSleep: compare systemd's sleep settings with the plan once it is
+  // saved, and apply them if they differ (one password prompt).
+  function runHelper(arguments, checkSleep) {
+    root.helperQueue = root.helperQueue.concat([{ args: arguments, checkSleep: !!checkSleep }])
+    pumpHelper()
+    return true
+  }
+
+  function pumpHelper() {
+    if (settingsProcess.running || hibernateConfigProcess.running || root.helperQueue.length === 0) return
+    var next = root.helperQueue[0]
+    root.helperQueue = root.helperQueue.slice(1)
+    root.saving = true
+    root.lastError = ""
+    root.currentHelperCheck = next.checkSleep
+    settingsProcess.command = ["python3", root.helperPath].concat(next.args)
+    settingsProcess.running = true
+  }
+
+  // "default" (or anything else) changes the default; "ac" or "battery" only
+  // what applies on that power source.
+  function sourceArguments(source) {
+    var current = ["--current", root.powerSource]
+    return Model.sources.indexOf(source) >= 0 ? ["--source", source].concat(current) : current
+  }
+
+  function setTimeout(key, seconds, source) {
+    if (Model.timeoutKeys.indexOf(key) < 0) return false
+    var value = Model.requestedSeconds(seconds)
+    if (value < 0) {
+      root.lastError = "Ignored an invalid timeout"
+      return false
+    }
+    return runHelper(["set-" + key, String(value)].concat(sourceArguments(source)))
+  }
+
+  function setScreensaver(seconds, source) { return setTimeout("screensaver", seconds, source) }
+  function setDisplay(seconds, source) { return setTimeout("display", seconds, source) }
+  function setLock(seconds, source) { return setTimeout("lock", seconds, source) }
+  function setSleep(seconds, source) { return setTimeout("sleep", seconds, source) }
+
+  // value: 0 (Off), seconds of sleep before hibernating, or "low-battery".
+  function setHibernate(value, source) {
+    var requested = Model.requestedHibernate(value)
+    if (requested === -1) {
+      root.lastError = "Ignored an invalid hibernate setting"
+      return false
+    }
+    // The choice is one system setting, held by On battery (or the default);
+    // Plugged in can only turn it off, or follow On battery (inherit).
+    if (source === "ac" && requested !== 0) {
+      root.lastError = "The hibernate delay is system-wide; Plugged in can only turn it off or follow On battery"
+      return false
+    }
+    if (requested !== 0 && !root.suspendThenHibernateAvailable) {
+      root.lastError = "Hibernation is not available on this computer"
+      return false
+    }
+    if (requested === Model.hibernateLowBattery && !root.batteryPresent) {
+      root.lastError = "Hibernating on low battery needs a battery"
+      return false
+    }
+    var target = Model.sources.indexOf(source) >= 0 ? source : "default"
+    return runHelper(["set-hibernate", String(requested)].concat(sourceArguments(target)), true)
+  }
+
+  function checkSleepConfig(applyIfNeeded) {
+    if (applyIfNeeded) root.applySleepConfigWanted = true
+    if (sleepCheckProcess.running) {
+      root.sleepCheckPending = true
+      return
+    }
+    sleepCheckProcess.command = ["python3", root.helperPath, "hibernate-check",
+      "--battery", root.batteryPresent ? "yes" : "no"]
+    sleepCheckProcess.running = true
+  }
+
+  function hibernateHelperCurrent() {
+    var installed = ""
+    var bundled = ""
+    try { installed = installedHibernateHelper.text() } catch (error) { installed = "" }
+    try { bundled = bundledHibernateHelper.text() } catch (error) { bundled = "" }
+    return installed !== "" && installed === bundled
+  }
+
+  // Write systemd's sleep settings for the plan (and remove Sandman's), asking
+  // for the administrator password.
+  function applySleepConfig() {
+    var status = root.sleepConfigStatus
+    if (!status || !status.known || hibernateConfigProcess.running) return false
+    var desired = status.desired
+    var delay = desired ? String(desired.delay) : "0"
+    var onAc = desired && desired.onAC === false ? "no" : "yes"
+    root.lastError = ""
+    root.applyingSleepConfig = true
+    installedHibernateHelper.reload()
+    if (root.hibernateHelperCurrent()) {
+      hibernateConfigProcess.command = ["pkexec", root.hibernateHelperPath,
+        "configure-hibernate", delay, "--on-ac", onAc]
+    } else {
+      // The paths and values only ever land in positional parameters.
+      hibernateConfigProcess.command = ["pkexec", "/usr/bin/sh", "-c",
+        'install -D -o root -g root -m 0755 "$1" "$2" && exec "$2" configure-hibernate "$3" --on-ac "$4"',
+        "omapowerplan", root.bundledHibernateHelperPath, root.hibernateHelperPath, delay, onAc]
+    }
+    hibernateConfigProcess.running = true
+    return true
+  }
+
+  function diagnoseHibernation() {
+    if (!hibernateDiagnosticProcess.running) hibernateDiagnosticProcess.running = true
+  }
+
+  // Omarchy's own setup, in a terminal: it asks for the password, shows how
+  // much disk it will use, rebuilds the boot image and offers to restart.
+  function setUpHibernation() {
+    if (!root.hibernateSetupAvailable) return false
+    Quickshell.execDetached(["env", "-u", "MALLOC_CONF", "bash", "-lc", 'exec "$@"', "bash",
+      "omarchy-launch-floating-terminal-with-presentation", "omarchy-hibernation-setup"])
+    root.hibernateSetupStarted = true
+    return true
+  }
+
+  function setLid(action, source) {
+    var value = String(action)
+    if (Model.lidActions.indexOf(value) < 0) {
+      root.lastError = "Ignored an invalid lid action"
+      return false
+    }
+    return runHelper(["set-lid", value].concat(sourceArguments(source)))
+  }
+
+  // Let a power source follow the default again.
+  function inherit(key, source) {
+    if (Model.sources.indexOf(source) < 0) return false
+    if (Model.timeoutKeys.concat(["hibernate", "lid"]).indexOf(key) < 0) return false
+    return runHelper(["inherit", key, "--source", source, "--current", root.powerSource], key === "hibernate")
+  }
+
+  function setBatteryRule(kind, level, action) {
+    if (kind !== "low" && kind !== "critical") return false
+    var args = ["set-battery-rule", kind]
+    if (level >= 0) args = args.concat(["--level", String(Math.round(level))])
+    if (action) args = args.concat(["--action", String(action)])
+    return runHelper(args)
+  }
+
+  function refresh() {
+    configFile.reload()
+    reloadProfiles()
+    diagnoseHibernation()
+    if (root.configLoaded) checkSleepConfig(false)
+  }
+
+  function rearmIdleMonitor() {
+    cancelIdleCycle()
+    if (!root.cycleEnabled) return
+    root.idleMonitorRearming = true
+    Qt.callLater(function() { root.idleMonitorRearming = false })
+  }
+
+  function resetScreensaverWindows() {
+    root.screensaverWindows = ({})
+    root.screensaverWindowCount = 0
+  }
+
+  function setScreensaverWindow(address, visible) {
+    var key = String(address || "")
+    if (!key) return
+    var next = Object.assign({}, root.screensaverWindows)
+    if (visible) next[key] = true
+    else delete next[key]
+    root.screensaverWindows = next
+    root.screensaverWindowCount = Object.keys(next).length
+  }
+
+  function eventParts(event, count) {
+    try {
+      if (event && event.parse) return event.parse(count)
+    } catch (error) {
+    }
+    return String(event && event.data ? event.data : "").split(",")
+  }
+
+  function handleHyprlandEvent(event) {
+    var name = String(event && event.name ? event.name : "")
+    var parts = eventParts(event, name === "openwindow" ? 4 : 1)
+    if (name === "openwindow" && String(parts[2] || "") === root.screensaverClass) {
+      setScreensaverWindow(parts[0], true)
+      screensaverGrace.stop()
+    } else if (name === "closewindow" && root.screensaverWindows[String(parts[0] || "")]) {
+      setScreensaverWindow(parts[0], false)
+      if (root.screensaverWindowCount === 0) screensaverCloseGrace.restart()
+    }
+  }
+
+  function refreshStayAwakeState() {
+    if (!stayAwakeProbe.running) stayAwakeProbe.running = true
+  }
+
+  function applyStayAwake(value) {
+    root.stayAwake = !!value
+    root.stayAwakeStateLoaded = true
+  }
+
+  function startIdleCycle() {
+    if (!root.engine || !root.cycleEnabled || root.idleCycleRunning) return
+    root.idleCycleRunning = true
+    refreshLockState()
+    resetScreensaverWindows()
+
+    // Omarchy starts the screensaver at the screensaver boundary. It briefly
+    // reports compositor activity while opening, so allow its window event to
+    // arrive before deciding that the user really returned. Arm the grace now if
+    // the screensaver is the first stage, otherwise schedule it for the later
+    // screensaver boundary (e.g. Display=2m, Screensaver=5m) so launching it
+    // then does not cancel the cycle and turn the displays back on.
+    if (root.screensaverSeconds > 0) {
+      if (root.firstIdleSeconds === root.screensaverSeconds) screensaverGrace.restart()
+      else screensaverBoundaryTimer.restart()
+    }
+
+    if (root.displayEnabled) {
+      if (root.displayDelaySeconds === 0) turnDisplaysOff()
+      else displayTimer.restart()
+    }
+
+    if (root.sleepEnabled) {
+      if (root.sleepDelaySeconds === 0) requestSuspend()
+      else sleepTimer.restart()
+    }
+  }
+
+  function cancelIdleCycle() {
+    displayTimer.stop()
+    sleepTimer.stop()
+    screensaverGrace.stop()
+    screensaverCloseGrace.stop()
+    screensaverBoundaryTimer.stop()
+    root.idleCycleRunning = false
+    resetScreensaverWindows()
+    if (root.displaysOff) turnDisplaysOn()
+  }
+
+  function handleIdleChanged() {
+    if (idleMonitor.isIdle) startIdleCycle()
+    else cancelIfUserReturned()
+  }
+
+  onSessionLockedChanged: if (!root.sessionLocked && root.idleCycleRunning) cancelIdleCycle()
+  // Bring Omarchy's screensaver and lock in line with the source, and let the
+  // battery rules see the change (plugging in re-arms them).
+  onPowerSourceChanged: {
+    if (root.configLoaded && root.engine) runHelper(["apply", "--current", root.powerSource])
+    // Omarchy switches the profile on UPower's word; when UPower missed the
+    // change, switch to the source's profile here.
+    if (root.engine && root.onBattery !== root.upowerOnBattery && !profileProcess.running) {
+      profileProcess.command = ["omarchy-powerprofiles-set", root.powerSource]
+      profileProcess.running = true
+    }
+    checkBattery()
+  }
+  onSourceInDoubtChanged: {
+    if (root.sourceInDoubt) checkLinePower()
+    else root.chargerGone = false
+  }
+  onBatteryPercentChanged: checkBattery()
+  // What systemd has to hold depends on whether there is a battery.
+  onBatteryPresentChanged: if (root.configLoaded) checkSleepConfig(false)
+
+  function claimEngine() {
+    if (!OmapowerplanBridge.Bridge.service) OmapowerplanBridge.Bridge.service = root
+  }
+
+  function startEngine() {
+    if (root.engineStarted) return
+    root.engineStarted = true
+    initializeProcess.running = true
+  }
+
+  onEngineChanged: if (root.engine) startEngine()
+
+  Component.onCompleted: {
+    OmapowerplanBridge.Bridge.copies += 1
+    claimEngine()
+    if (!root.engine) console.info("omapowerplan: another Omapowerplan service runs in this shell; this copy stays idle")
+    refreshLockState()
+    refreshStayAwakeState()
+  }
+
+  Connections {
+    target: OmapowerplanBridge.Bridge
+    function onServiceChanged() { root.claimEngine() }
+  }
+
+  Component.onDestruction: {
+    OmapowerplanBridge.Bridge.copies -= 1
+    if (OmapowerplanBridge.Bridge.service === root) OmapowerplanBridge.Bridge.service = null
+  }
+
+  function turnDisplaysOff() {
+    if (!root.displayEnabled || !root.idleAllowed || displayOffProcess.running) return
+    root.displaysOff = true
+    root.lastError = ""
+    displayOffProcess.running = true
+  }
+
+  function turnDisplaysOn() {
+    root.displaysOff = false
+    if (displayOnProcess.running) return
+    displayOnProcess.running = true
+  }
+
+  function requestSuspend() {
+    if (!root.sleepEnabled || !root.idleAllowed || suspendProcess.running) return
+    root.suspendPending = true
+    root.lastError = ""
+    // --idle: back off while an application holds a sleep inhibitor.
+    suspendProcess.command = ["python3", root.helperPath, "sleep", "--idle"]
+      .concat(root.hibernateAfterSleep ? ["--hibernate-after"] : [])
+    suspendProcess.running = true
+  }
+
+  // Quickshell's IdleMonitor does not re-register its idle notification when
+  // only `timeout` changes. Toggle it off and back on so changed settings take
+  // effect without requiring an omarchy-shell restart.
+  onScreensaverSecondsChanged: rearmIdleMonitor()
+  onDisplaySecondsChanged: rearmIdleMonitor()
+  onSleepSecondsChanged: rearmIdleMonitor()
+  // Toggling Stay Awake cancels any pending stage and starts a fresh idle period.
+  onCycleEnabledChanged: rearmIdleMonitor()
+
+  LidService {
+    id: lidService
+    // "system" leaves the lid to logind and holds no inhibitor.
+    action: root.engine ? root.lidAction : "system"
+    hibernateAfterSleep: root.hibernateAfterSleep
+    helperPath: root.helperPath
+    onErrorOccurred: function(message) { root.lastError = message }
+  }
+
+  Process {
+    id: hibernateDiagnosticProcess
+    command: ["python3", root.helperPath, "diagnose-hibernate"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var result = JSON.parse(String(text))
+          root.hibernateDiagnostic = String(result.summary || "")
+          root.hibernateReason = String(result.reason || "unknown")
+          root.hibernateSetupAvailable = result.setup === true
+        } catch (error) {
+          root.hibernateDiagnostic = ""
+          root.hibernateReason = "unknown"
+          root.hibernateSetupAvailable = false
+        }
+      }
+    }
+    Component.onCompleted: running = true
+  }
+
+  Process {
+    id: sleepCheckProcess
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var status = null
+        try { status = JSON.parse(String(text)) } catch (error) { status = null }
+        root.sleepConfigStatus = status
+        if (root.sleepCheckPending) return
+        var wanted = root.applySleepConfigWanted
+        root.applySleepConfigWanted = false
+        if (wanted && status && status.known && !status.matches && status.fixable) root.applySleepConfig()
+      }
+    }
+    onExited: {
+      if (!root.sleepCheckPending) return
+      root.sleepCheckPending = false
+      Qt.callLater(function() { root.checkSleepConfig(false) })
+    }
+  }
+
+  FileView {
+    id: installedHibernateHelper
+    path: root.hibernateHelperPath
+    blockLoading: true
+    printErrors: false
+  }
+
+  FileView {
+    id: bundledHibernateHelper
+    path: root.bundledHibernateHelperPath
+    blockLoading: true
+    printErrors: false
+  }
+
+  Process {
+    id: initializeProcess
+    command: ["python3", root.helperPath, "init"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.configState = Model.parseConfig(text)
+    }
+    // Started by startEngine(), so an idle copy never writes the settings.
+    onExited: function(exitCode) {
+      if (exitCode !== 0) root.lastError = "Could not initialize Omapowerplan settings"
+      root.configLoaded = true
+      configFile.reload()
+      root.runHelper(["apply", "--current", root.powerSource])
+      root.checkBattery()
+      root.checkSleepConfig(false)
+    }
+  }
+
+  Process {
+    id: hibernateConfigProcess
+    stderr: SplitParser { onRead: function(line) { console.info("omapowerplan: " + line) } }
+    onExited: function(exitCode) {
+      root.applyingSleepConfig = false
+      installedHibernateHelper.reload()
+      // pkexec: 126 when the prompt was dismissed, 127 when it was refused.
+      if (exitCode === 126 || exitCode === 127)
+        root.lastError = "The hibernate setting is not applied yet: the password prompt was cancelled"
+      else if (exitCode !== 0)
+        root.lastError = "Could not change the system hibernate setting"
+      root.checkSleepConfig(false)
+      Qt.callLater(root.pumpHelper)
+    }
+  }
+
+  Process {
+    id: settingsProcess
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: if (String(text).trim() !== "") root.configState = Model.parseConfig(text)
+    }
+    stderr: SplitParser { onRead: function(line) { console.info(line) } }
+    onExited: function(exitCode) {
+      root.saving = false
+      if (exitCode !== 0) root.lastError = "Could not save that setting"
+      else if (root.currentHelperCheck) root.checkSleepConfig(true)
+      root.currentHelperCheck = false
+      configFile.reload()
+      // Deferred: the process still reports running while it signals exit.
+      Qt.callLater(root.pumpHelper)
+    }
+  }
+
+  FileView {
+    id: configFile
+    path: root.configPath
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.configState = Model.parseConfig(text())
+    onFileChanged: reload()
+  }
+
+  Process {
+    id: profileListProcess
+    command: ["omarchy-powerprofiles-list"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var names = String(text).split("\n").map(function(line) { return line.trim() })
+          .filter(function(line) { return line !== "" })
+        if (names.length > 0) root.availableProfiles = names
+      }
+    }
+    Component.onCompleted: running = true
+  }
+
+  FileView {
+    id: acProfileFile
+    path: root.profileStateDir + "/ac"
+    printErrors: false
+    onLoaded: root.storedAcProfile = text().trim()
+    onLoadFailed: root.storedAcProfile = ""
+  }
+
+  FileView {
+    id: batteryProfileFile
+    path: root.profileStateDir + "/battery"
+    printErrors: false
+    onLoaded: root.storedBatteryProfile = text().trim()
+    onLoadFailed: root.storedBatteryProfile = ""
+  }
+
+  Process {
+    id: linePowerProcess
+    command: ["python3", root.helperPath, "line-power"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var result = null
+        try { result = JSON.parse(String(text)) } catch (error) { result = null }
+        var gone = !!(result && result.known && !result.online)
+        if (gone && !root.chargerGone) console.info("omapowerplan: UPower says plugged in, but no charger is online; using the battery plan")
+        root.chargerGone = root.sourceInDoubt && gone
+      }
+    }
+  }
+
+  // Keep asking while in doubt: the firmware may notice a late unplug, and a
+  // weak charger can be plugged in while the battery still discharges.
+  Timer {
+    interval: 30000
+    repeat: true
+    running: root.sourceInDoubt
+    onTriggered: root.checkLinePower()
+  }
+
+  Process {
+    id: profileProcess
+    stderr: SplitParser { onRead: function(line) { console.info("omapowerplan: " + line) } }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) root.profileError = "Could not change the power profile"
+      root.reloadProfiles()
+    }
+  }
+
+  // Another tool (Omarchy's menu, a keybinding) can save the profile for the
+  // source in use; it does so while switching, so a switch is the cue.
+  Connections {
+    target: PowerProfiles
+    function onProfileChanged() { root.reloadProfiles() }
+  }
+
+  Process {
+    id: batteryActionProcess
+    stderr: SplitParser { onRead: function(line) { console.info("omapowerplan: " + line) } }
+    onExited: Qt.callLater(root.pumpBatteryActions)
+  }
+
+  Process {
+    id: stayAwakeProbe
+    // Create the directory so the watcher below has something to watch.
+    command: ["sh", "-c", "mkdir -p \"$1\" && test -e \"$2\"", "sh",
+      root.stayAwakeStateDir, root.stayAwakeStatePath]
+    onExited: function(exitCode) {
+      root.applyStayAwake(exitCode === 0)
+      stayAwakeDirWatcher.reload()
+    }
+  }
+
+  // Watch the directory: the flag file itself is created and deleted.
+  FileView {
+    id: stayAwakeDirWatcher
+    path: root.stayAwakeStateDir
+    watchChanges: true
+    printErrors: false
+    onFileChanged: root.refreshStayAwakeState()
+  }
+
+  // Fallback for missed watch events, e.g. if the directory is recreated.
+  Timer {
+    interval: 30000
+    repeat: true
+    running: true
+    onTriggered: root.refreshStayAwakeState()
+  }
+
+  IdleMonitor {
+    id: idleMonitor
+    enabled: root.engine && root.cycleEnabled && !root.idleMonitorRearming
+    timeout: root.firstIdleSeconds
+    respectInhibitors: true
+    onIsIdleChanged: root.handleIdleChanged()
+  }
+
+  Timer {
+    id: displayTimer
+    interval: root.displayDelaySeconds * 1000
+    repeat: false
+    onTriggered: root.turnDisplaysOff()
+  }
+
+  Timer {
+    id: sleepTimer
+    interval: root.sleepDelaySeconds * 1000
+    repeat: false
+    onTriggered: root.requestSuspend()
+  }
+
+  Timer {
+    id: screensaverGrace
+    interval: 3000
+    repeat: false
+    onTriggered: root.cancelIfUserReturned()
+  }
+
+  // Hyprland can announce the screensaver closing before Omarchy reports the lock.
+  Timer {
+    id: screensaverCloseGrace
+    interval: 1500
+    repeat: false
+    onTriggered: root.cancelIfUserReturned()
+  }
+
+  // When the screensaver boundary comes after the first idle stage (e.g. displays
+  // off before the screensaver), arm the grace as that boundary arrives so the
+  // screensaver launch's brief activity does not cancel the cycle.
+  Timer {
+    id: screensaverBoundaryTimer
+    interval: Math.max(0, root.screensaverSeconds - root.firstIdleSeconds) * 1000
+    repeat: false
+    onTriggered: if (root.idleCycleRunning) screensaverGrace.restart()
+  }
+
+  Process {
+    id: lockProbe
+    command: ["omarchy-shell", "lock", "isLocked"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        root.sessionLocked = String(text).trim() === "true"
+        root.finishCancelCheck()
+      }
+    }
+  }
+
+  // Only an unlock needs watching: it ends the cycle (onSessionLockedChanged).
+  Timer {
+    interval: 5000
+    repeat: true
+    running: root.idleCycleRunning && root.sessionLocked
+    onTriggered: root.refreshLockState()
+  }
+
+  Connections {
+    target: Hyprland
+    function onRawEvent(event) { root.handleHyprlandEvent(event) }
+  }
+
+  // Hyprland's Lua config parses `hyprctl dispatch` args as Lua, so the classic
+  // `dpms off` form is a syntax error there; use the `hl.dsp` shorthand and fall
+  // back to the classic form for older Hyprland, mirroring omarchy-launch-screensaver.
+  // The action MUST be passed as a table (`{ action = "off" }`); a bare string is
+  // treated as the default *toggle*, so an explicit "on" after input already woke
+  // the displays would toggle them back off.
+  Process {
+    id: displayOffProcess
+    command: ["bash", "-lc", "hyprctl dispatch 'hl.dsp.dpms({ action = \"off\" })' || hyprctl dispatch dpms off"]
+    onExited: function(exitCode) {
+      if (exitCode !== 0) {
+        root.displaysOff = false
+        root.lastError = "Could not turn the displays off"
+      }
+    }
+  }
+
+  Process {
+    id: displayOnProcess
+    command: ["bash", "-lc", "hyprctl dispatch 'hl.dsp.dpms({ action = \"on\" })' || hyprctl dispatch dpms on"]
+    onExited: lidService.reapplyAfterGlobalDisplayOn()
+  }
+
+  Process {
+    id: suspendProcess
+    command: ["systemctl", "suspend"]
+    // Say in the shell log why sleep did not happen, e.g. which inhibitor held it off.
+    stderr: SplitParser { onRead: function(line) { console.info(line) } }
+    onExited: function(exitCode) {
+      root.suspendPending = false
+      root.cancelIdleCycle()
+      if (exitCode !== 0)
+        root.lastError = root.hibernateAfterSleep
+          ? "Suspend then hibernate was blocked or unavailable"
+          : "Sleep was blocked by the system or an application"
+    }
+  }
+
+  IpcHandler {
+    target: "olandese.omapowerplan"
+    enabled: root.engine
+
+    function status(): string {
+      return JSON.stringify({
+        serviceCopies: OmapowerplanBridge.Bridge.copies,
+        powerSource: root.powerSource,
+        upowerOnBattery: root.upowerOnBattery,
+        chargerGone: root.chargerGone,
+        batteryPercent: root.batteryPercent,
+        config: root.configState,
+        effective: root.effective,
+        profiles: { available: root.availableProfiles, active: root.activeProfile,
+          plan: root.planProfile, overridden: root.profileOverridden,
+          ac: root.profileFor("ac"), battery: root.profileFor("battery") },
+        lowFired: root.lowFired,
+        criticalFired: root.criticalFired,
+        lidPresent: root.lidPresent,
+        lidClosed: root.lidClosed,
+        internalDisplay: root.internalDisplay,
+        hibernateAvailable: root.hibernateAvailable,
+        suspendThenHibernateAvailable: root.suspendThenHibernateAvailable,
+        hibernateDiagnostic: root.hibernateDiagnostic,
+        hibernateReason: root.hibernateReason,
+        hibernateSetupAvailable: root.hibernateSetupAvailable,
+        hibernateAfterSleep: root.hibernateAfterSleep,
+        sleepConfig: root.sleepConfigStatus,
+        hibernateHelperCurrent: root.hibernateHelperCurrent(),
+        idle: idleMonitor.isIdle,
+        sessionLocked: root.sessionLocked,
+        stayAwake: root.stayAwake,
+        stayAwakeStateLoaded: root.stayAwakeStateLoaded,
+        idleMonitoringEnabled: root.cycleEnabled,
+        idleCycleRunning: root.idleCycleRunning,
+        displayDelay: root.displayDelaySeconds,
+        displaysOff: root.displaysOff,
+        sleepDelay: root.sleepDelaySeconds,
+        screensaverWindows: root.screensaverWindowCount,
+        saving: root.saving,
+        suspendPending: root.suspendPending,
+        error: root.lastError
+      })
+    }
+
+    // source: "default", "ac" or "battery".
+    function set(key: string, value: string, source: string): bool {
+      if (key === "lid") return root.setLid(value, source)
+      if (key === "hibernate") return root.setHibernate(value, source)
+      return root.setTimeout(key, Number(value), source)
+    }
+    function inherit(key: string, source: string): bool { return root.inherit(key, source) }
+    function setPowerProfile(source: string, profile: string): bool { return root.setPowerProfile(source, profile) }
+    // Switch now without changing the plan (until the next plug or unplug).
+    function overrideProfile(profile: string): bool { return root.overrideProfile(profile) }
+    // level -1 or action "" keeps that part.
+    function setBatteryRule(kind: string, level: int, action: string): bool { return root.setBatteryRule(kind, level, action) }
+    // bool, not void: qmllint (Qt 6.12) exits 255 on any `: void` annotation.
+    function refresh(): bool { root.refresh(); return true }
+    // Write systemd's sleep settings for the plan (asks for the password).
+    function applyHibernate(): bool { return root.applySleepConfig() }
+    function setUpHibernation(): bool { return root.setUpHibernation() }
+  }
+}

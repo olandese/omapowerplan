@@ -1,0 +1,326 @@
+.pragma library
+
+// Settings model. The timeout and lid parts come from Sandman by Pierre Berube
+// (MIT, see THIRD_PARTY_NOTICES.md); the per-power-source plan and the
+// battery rules are Omapowerplan's.
+
+var screensaverPresets = [0, 60, 120, 300, 600, 900, 1800]
+var displayPresets = [0, 60, 120, 300, 600, 900, 1800]
+var lockPresets = [0, 300, 600, 900, 1800, 3600]
+var sleepPresets = [0, 900, 1800, 3600, 7200]
+var hibernatePresets = [0, 1800, 3600, 7200, 14400, 28800]
+// Suspend then hibernate with no delay set: systemd hibernates a laptop once
+// its battery runs low, and needs no system-wide setting for it.
+var hibernateLowBattery = "low-battery"
+var lidActions = ["system", "nothing", "display", "sleep", "hibernate"]
+var sources = ["ac", "battery"]
+var timeoutKeys = ["screensaver", "display", "lock", "sleep"]
+var batteryActions = {
+  low: ["nothing", "notify", "saver", "saver-notify"],
+  critical: ["nothing", "notify", "sleep", "hibernate", "poweroff"]
+}
+// UPower takes its own last-resort action at 2%, so critical stays above it.
+var batteryLevelRange = { low: [5, 80], critical: [3, 30] }
+var batteryLevelPresets = { low: [10, 15, 20, 25, 30, 40, 50], critical: [3, 5, 7, 10, 15] }
+var defaultBatteryRules = {
+  low: { level: 20, action: "nothing" },
+  critical: { level: 5, action: "nothing" }
+}
+
+var maxTimeoutSeconds = 7 * 24 * 60 * 60
+
+// Validate a caller-supplied timeout, including one arriving over IPC.
+// Returns whole seconds in [0, maxTimeoutSeconds], or -1 when the value is
+// unusable. Callers must treat -1 as "reject" and never as 0: coercing a bad
+// value to 0 would read as "Off" and stand auto-lock down.
+//
+// Out-of-range values are rejected rather than clamped, matching the CLI. A
+// clamp would turn an absurd setLock into a seven-day timeout, which is the
+// same silent weakening this is meant to prevent.
+function requestedSeconds(value) {
+  var number = Number(value)
+  if (!isFinite(number)) return -1
+  number = Math.round(number)
+  if (number < 0 || number > maxTimeoutSeconds) return -1
+  return number
+}
+
+// Normalize a value already on disk. Unlike requestedSeconds there is no caller
+// to report back to, so an oversized value is clamped rather than rejected -
+// the bound is what keeps sleepDelaySeconds * 1000 inside a 32-bit int.
+function normalizedSeconds(value, fallback, allowOff) {
+  var number = Number(value)
+  if (!isFinite(number)) return fallback
+  number = Math.round(number)
+  if (allowOff && number === 0) return 0
+  if (number <= 0) return fallback
+  return Math.min(number, maxTimeoutSeconds)
+}
+
+function normalizedHibernate(value) {
+  return value === hibernateLowBattery ? hibernateLowBattery : normalizedSeconds(value, 0, true)
+}
+
+// A hibernate value asked for: 0 (Off), seconds, the low-battery choice, or -1.
+function requestedHibernate(value) {
+  return value === hibernateLowBattery ? hibernateLowBattery : requestedSeconds(value)
+}
+
+// The delay a hibernate value needs systemd to hold, or 0 when it needs none.
+function timedHibernate(value) {
+  return typeof value === "number" && value > 0 ? value : 0
+}
+
+function normalizedLidAction(value) {
+  var action = String(value || "system")
+  return lidActions.indexOf(action) >= 0 ? action : "system"
+}
+
+function lidActionLabel(action) {
+  switch (normalizedLidAction(action)) {
+  case "nothing": return "Do nothing"
+  case "display": return "Display off"
+  case "sleep": return "Sleep"
+  case "hibernate": return "Hibernate"
+  default: return "System default"
+  }
+}
+
+// Read one of logind's Can* answers. "inhibited" means the machine supports
+// the action but a sleep lock is held right now (omarchy update holds one while
+// it restarts the shell). Sandman asks only at startup, so reading that answer
+// as "unsupported" would hide the action until the next shell restart.
+function powerActionSupported(answer) {
+  return answer === "yes" || answer === "inhibited"
+}
+
+function parseConfig(raw) {
+  var parsed = {}
+  try { parsed = JSON.parse(String(raw || "{}")) }
+  catch (error) { parsed = {} }
+
+  return {
+    screensaver: normalizedSeconds(parsed.screensaver, 150, true),
+    display: normalizedSeconds(parsed.display, 0, true),
+    lock: normalizedSeconds(parsed.lock, 300, true),
+    sleep: normalizedSeconds(parsed.sleep, 0, true),
+    hibernate: normalizedHibernate(parsed.hibernate),
+    lid: normalizedLidAction(parsed.lid),
+    ac: normalizedOverrides(parsed.ac),
+    battery: normalizedOverrides(parsed.battery),
+    lowBattery: batteryRule(parsed.lowBattery, "low"),
+    criticalBattery: batteryRule(parsed.criticalBattery, "critical")
+  }
+}
+
+// A source's own values; anything unusable is dropped so it follows the
+// default. The hibernate delay is one systemd setting, so a source can only
+// turn hibernation off.
+function normalizedOverrides(value) {
+  var result = {}
+  if (!value || typeof value !== "object" || Array.isArray(value)) return result
+  for (var i = 0; i < timeoutKeys.length; i++) {
+    var key = timeoutKeys[i]
+    if (!(key in value) || typeof value[key] === "boolean") continue
+    var number = Number(value[key])
+    if (value[key] === null || value[key] === "" || !isFinite(number) || number < 0) continue
+    result[key] = Math.min(Math.round(number), maxTimeoutSeconds)
+  }
+  if (value.hibernate === 0) result.hibernate = 0
+  if (typeof value.lid === "string" && lidActions.indexOf(value.lid) >= 0) result.lid = value.lid
+  return result
+}
+
+function batteryRule(value, kind) {
+  var fallback = defaultBatteryRules[kind]
+  var rule = value && typeof value === "object" ? value : {}
+  var range = batteryLevelRange[kind]
+  var level = rule.level
+  if (typeof level !== "number" || Math.round(level) !== level || level < range[0] || level > range[1])
+    level = fallback.level
+  var action = batteryActions[kind].indexOf(rule.action) >= 0 ? rule.action : fallback.action
+  return { level: level, action: action }
+}
+
+// The defaults with one source's own values on top.
+function effectiveConfig(config, source) {
+  var base = config || parseConfig("{}")
+  var result = {
+    screensaver: base.screensaver, display: base.display, lock: base.lock,
+    sleep: base.sleep, hibernate: base.hibernate, lid: base.lid
+  }
+  var own = sources.indexOf(source) >= 0 && base[source] ? base[source] : {}
+  for (var key in own) result[key] = own[key]
+  return result
+}
+
+// Whether going to sleep now should be suspend-then-hibernate. Sleeping while
+// plugged in still uses it when hibernation is on for the battery: with the
+// delay waiting for AC to go (HibernateOnACPower=no) or with no delay, a laptop
+// unplugged while asleep then hibernates instead of running flat. Without a
+// battery only a delay means anything; systemd would otherwise hibernate after
+// its own 2 hours.
+function hibernateAfterSleep(config, source, batteryPresent) {
+  var base = config || parseConfig("{}")
+  if (!batteryPresent) return timedHibernate(base.hibernate) > 0
+  var onBattery = effectiveConfig(base, "battery").hibernate
+  if (source === "battery") return onBattery !== 0
+  return effectiveConfig(base, "ac").hibernate !== 0 || onBattery !== 0
+}
+
+// Whether a source sets a value of its own, rather than following the default.
+function overrides(config, source, key) {
+  return !!(config && config[source] && key in config[source])
+}
+
+function batteryActionLabel(action) {
+  switch (action) {
+  case "notify": return "Notify me"
+  case "saver": return "Switch to Power saver"
+  case "saver-notify": return "Power saver + notify"
+  case "sleep": return "Sleep"
+  case "hibernate": return "Hibernate"
+  case "poweroff": return "Shut down"
+  default: return "Do nothing"
+  }
+}
+
+// Decide the low and critical battery actions for one battery reading.
+// Each fires once per discharge: plugging in re-arms both. The low action may
+// fire on the first reading (switching to Power saver at login is harmless),
+// but the critical one only when the level is crossed while the shell runs,
+// so a login on a nearly flat battery is not met with an instant shutdown.
+function batteryStep(state) {
+  var s = state || {}
+  var result = { lowFired: !!s.lowFired, criticalFired: !!s.criticalFired, runLow: false, runCritical: false }
+  if (!s.onBattery || !(s.percentage >= 0)) {
+    if (!s.onBattery) {
+      result.lowFired = false
+      result.criticalFired = false
+    }
+    return result
+  }
+  var low = s.low || defaultBatteryRules.low
+  var critical = s.critical || defaultBatteryRules.critical
+  if (!result.lowFired && low.action !== "nothing" && s.percentage <= low.level) {
+    result.lowFired = true
+    result.runLow = true
+  }
+  if (!result.criticalFired && critical.action !== "nothing" && s.percentage <= critical.level) {
+    result.criticalFired = true
+    result.runCritical = s.previous > critical.level
+  }
+  return result
+}
+
+function formatDuration(seconds) {
+  var value = Number(seconds)
+  if (!isFinite(value) || value <= 0) return "Off"
+  if (value < 60) return Math.round(value) + " sec"
+
+  var minutes = value / 60
+  if (minutes < 60) {
+    var minuteLabel = minutes === Math.round(minutes)
+      ? String(Math.round(minutes)) : minutes.toFixed(1).replace(/\.0$/, "")
+    return minuteLabel + " min"
+  }
+
+  var hours = minutes / 60
+  return (hours === Math.round(hours) ? String(Math.round(hours)) : hours.toFixed(1)) + (hours === 1 ? " hour" : " hours")
+}
+
+function isPreset(value, presets) {
+  var seconds = Number(value)
+  for (var i = 0; i < presets.length; i++) {
+    if (seconds === Number(presets[i])) return true
+  }
+  return false
+}
+
+function shouldCancelCycle(state) {
+  var current = state || {}
+  if (!current.cycleRunning) return false
+  if (current.idle) return false
+  if (current.sessionLocked) return false
+  if (Number(current.screensaverWindows) > 0) return false
+  if (current.graceRunning) return false
+  return true
+}
+
+function statusSummary(screensaver, display, lock, sleep, hibernate) {
+  var summary = "Screen " + formatDuration(screensaver)
+    + " · Displays " + formatDuration(display)
+    + " · Lock " + formatDuration(lock)
+    + " · Sleep " + formatDuration(sleep)
+  if (hibernate === hibernateLowBattery) summary += " · Hibernate on low battery"
+  else if (Number(hibernate) > 0) summary += " · Hibernate +" + formatDuration(hibernate)
+  return summary
+}
+
+// How long after locking the lock screen turns the displays off, in seconds,
+// from `omarchy-shell lock status`. Omarchy's own lock does it 5 s after
+// locking and does not report it; Lock Screen Explorer reports its delay
+// (blankMs) and whether it keeps the displays on. null: the lock screen keeps
+// them on, or it could not be asked.
+var stockLockBlankSeconds = 5
+
+function lockBlankSeconds(statusText) {
+  var status
+  try { status = JSON.parse(String(statusText)) } catch (error) { return null }
+  if (!status || typeof status !== "object") return null
+  if (status.keepDisplayOn === true || status.displayBlankingSuppressed === true) return null
+  if ("blankMs" in status) {
+    var ms = Number(status.blankMs)
+    return isFinite(ms) && ms >= 0 ? Math.round(ms / 1000) : null
+  }
+  return "locked" in status ? stockLockBlankSeconds : null
+}
+
+// When the lock screen has turned the displays off: the lock time plus its
+// delay, or 0 when it does not (no lock, or a lock screen that keeps them on).
+function displayOffCap(lockSeconds, blankSeconds) {
+  var lock = Number(lockSeconds)
+  if (!(lock > 0) || blankSeconds === null || blankSeconds === undefined) return 0
+  return lock + Number(blankSeconds)
+}
+
+// Whether the lock screen turns the displays off before Displays off would:
+// Off, or a time at or past the cap, then changes nothing.
+function displayFollowsLock(displaySeconds, cap) {
+  var display = Number(displaySeconds)
+  return cap > 0 && (!(display > 0) || display >= cap)
+}
+
+// A time typed into a cell after picking "Custom…", in seconds, or -1 when it
+// cannot be read. A bare number is minutes ("45"); "1:30" is hours and
+// minutes; numbers can carry h, m or s ("1h30", "1h 30m", "90m", "30s"), and a
+// bare number after hours counts as minutes. Must be above 0 and at most a week.
+function parseTimeEntry(text) {
+  var entry = String(text === undefined || text === null ? "" : text).trim().toLowerCase().replace(/,/g, ".")
+  if (entry === "") return -1
+  var seconds = 0
+  var clock = /^(\d+):([0-5]\d)$/.exec(entry)
+  if (clock) {
+    seconds = (Number(clock[1]) * 60 + Number(clock[2])) * 60
+  } else {
+    var units = { h: 3600, hr: 3600, hrs: 3600, hour: 3600, hours: 3600,
+      m: 60, min: 60, mins: 60, minute: 60, minutes: 60,
+      s: 1, sec: 1, secs: 1, second: 1, seconds: 1 }
+    var pattern = /(\d+(?:\.\d+)?)\s*([a-z]*)\s*/g
+    var consumed = 0
+    var match
+    while ((match = pattern.exec(entry)) !== null && match[0] !== "") {
+      if (match.index !== consumed) return -1
+      consumed = pattern.lastIndex
+      var unit = match[2]
+      if (unit !== "" && !(unit in units)) return -1
+      var size = unit === "" ? 60 : units[unit]
+      seconds += Number(match[1]) * size
+      if (unit === "" && consumed < entry.length) return -1
+    }
+    if (consumed !== entry.length) return -1
+  }
+  seconds = Math.round(seconds)
+  if (!(seconds > 0) || seconds > maxTimeoutSeconds) return -1
+  return seconds
+}

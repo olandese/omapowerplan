@@ -1,0 +1,1871 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import Quickshell.Services.UPower
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+import "PowerModel.js" as PowerModel
+import "Model.js" as Model
+import "bridge" as OmapowerplanBridge
+
+// The bar icon and its panel. The battery part (hero, charge bar, stats,
+// history, charge limit) is Omarchy's own power panel, by David Heinemeier
+// Hansson (MIT, see THIRD_PARTY_NOTICES.md). The power plan grid and the low
+// battery rules are Omapowerplan's.
+Panel {
+  id: root
+  moduleName: "olandese.omapowerplan"
+  ipcTarget: "olandese.omapowerplan.panel"
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+  function tr(key) { return strings.t(key) }
+
+  // The engine publishes itself on the Bridge (see bridge/Bridge.qml and
+  // Service.qml's `engine`). The bar is asked only if none has after a few
+  // seconds: Omacale's bar starts a copy of a plugin's service when asked
+  // before the shell's own copy has loaded, which would make two engines.
+  property bool askBar: false
+  readonly property var service: {
+    if (OmapowerplanBridge.Bridge.service) return OmapowerplanBridge.Bridge.service
+    if (!root.askBar || !bar || !bar.shell || typeof bar.shell.serviceFor !== "function") return null
+    return bar.shell.serviceFor("olandese.omapowerplan")
+  }
+
+  Timer {
+    interval: 3000
+    running: !OmapowerplanBridge.Bridge.service && !root.askBar
+    onTriggered: root.askBar = true
+  }
+
+  property var batteryInfo: ({})
+  property string activeChargeLimit: ""
+  property string chargeLimitError: ""
+  property bool cursorActive: false
+  property string focusRow: ""
+  property int focusCol: 0
+  property int openPopups: 0
+  // The cell where a time is being typed after "Custom…" ("lock:battery"), or "".
+  property string editCell: ""
+  property var dropdowns: ({})
+
+  readonly property bool showPercentage: setting("showPercentage", false) === true
+  readonly property real openPanelIndicatorWidth: showPercentage && !button.vertical ? button.paintedContentWidth : 0
+  readonly property bool batteryPresent: {
+    var device = UPower.displayDevice
+    return !!(device && device.isPresent)
+  }
+  readonly property bool chargeLimitSupported: root.batteryInfo.limit_supported === "1"
+  // The limit the battery really has, from the kernel (omapowerplan.py charge-limit).
+  // Shown where Omarchy cannot show the percentage: its switch then only knows
+  // on/off (UPower's "firmware" mode), or it does not see a limit at all.
+  property var kernelLimit: ({})
+  readonly property int firmwareLimitEnd: Number(root.kernelLimit.end) > 0 ? Number(root.kernelLimit.end) : 0
+  readonly property bool showFirmwareLimit: root.firmwareLimitEnd > 0 && root.batteryInfo.limit_mode !== "threshold"
+  readonly property string firmwareLimitText: {
+    if (!root.showFirmwareLimit) return ""
+    var end = Commons.I18n.formatNumber(root.firmwareLimitEnd) + "%"
+    var start = Number(root.kernelLimit.start) > 0 ? Commons.I18n.formatNumber(Number(root.kernelLimit.start)) + "%" : ""
+    return start !== ""
+      ? root.tr("omapowerplan.firmwareLimitRange").arg(end).arg(start)
+      : root.tr("omapowerplan.firmwareLimit").arg(end)
+  }
+  readonly property real limitTickFraction: root.chargeLimitFraction > 0 && root.activeChargeLimit === "on"
+    ? root.chargeLimitFraction
+    : (root.showFirmwareLimit ? root.firmwareLimitEnd / 100 : 0)
+  readonly property string helperPath: {
+    var url = String(Qt.resolvedUrl("omapowerplan.py"))
+    return decodeURIComponent(url.indexOf("file://") === 0 ? url.substring(7) : url)
+  }
+  readonly property bool chargeLimitEnabled: root.activeChargeLimit === "on" || root.activeChargeLimit === "once"
+
+  // What the Battery saver switch really is on this laptop:
+  // "threshold": Omarchy's switch is a percentage cap it can read;
+  // "firmware":  it only turns a firmware charge mode on or off, and no
+  //              percentage is visible (UPower's "firmware" mode);
+  // "kernel":    the kernel shows a percentage limit Omarchy's switch does not
+  //              control (ThinkPads with charge_stop_threshold): only that shows;
+  // "":          no limit at all.
+  readonly property string limitKind: {
+    if (!root.batteryPresent) return ""
+    if (root.chargeLimitSupported && root.batteryInfo.limit_mode === "threshold") return "threshold"
+    if (root.showFirmwareLimit) return "kernel"
+    return root.chargeLimitSupported ? "firmware" : ""
+  }
+  // In "kernel" the switch is hidden, unless its mode is on: then it stays,
+  // so it can be turned off.
+  readonly property bool limitSwitchShown: root.limitKind === "threshold" || root.limitKind === "firmware"
+    || (root.limitKind === "kernel" && root.chargeLimitSupported && root.chargeLimitEnabled)
+  readonly property bool limitIsMode: root.limitKind === "firmware" || root.limitKind === "kernel"
+  readonly property string limitSwitchLabel: root.limitIsMode ? root.tr("omapowerplan.limit.mode") : root.chargeLimitLabel
+  readonly property string limitDescription: {
+    if (!root.limitSwitchShown) return ""
+    var state = root.activeChargeLimit === "once" ? "once" : (root.activeChargeLimit === "on" ? "on" : "off")
+    if (root.limitIsMode) return root.tr("omapowerplan.limit.mode." + state)
+    var end = root.chargeLimitFraction > 0 ? Commons.I18n.formatNumber(Math.round(root.chargeLimitFraction * 100)) + "%" : ""
+    if (state === "on" && end === "") return ""
+    var text = root.tr("omapowerplan.limit.threshold." + state)
+    return state === "on" ? text.arg(end) : text
+  }
+  readonly property real chargeLimitFraction: PowerModel.chargeLimitFraction(root.batteryInfo)
+  readonly property string chargeLimitLabel: PowerModel.chargeLimitLabel(root.batteryInfo, root.tr, Commons.I18n.formatNumber)
+  readonly property bool showTopUpButton: root.limitSwitchShown && root.chargeLimitSupported && root.chargeLimitEnabled
+  readonly property bool toppingUpOnce: root.chargeLimitSupported && root.activeChargeLimit === "once"
+  readonly property string sleepShort: PowerModel.formatSleepShort(root.batteryInfo, Commons.I18n.formatNumber)
+  readonly property string sleepTooltip: PowerModel.formatSleepTooltip(root.batteryInfo, Commons.I18n.formatNumber)
+  readonly property bool sleepLowS0ix: PowerModel.isLowS0ix(root.batteryInfo)
+
+  // ---------- The plan, as the service reports it ----------
+  readonly property var config: service ? service.configState : Model.parseConfig("{}")
+  readonly property string powerSource: service ? service.powerSource : "ac"
+  // A column per power source. Without a battery there is one source, so one
+  // column (its header hidden), which edits the plan's defaults.
+  readonly property var columns: batteryPresent ? ["battery", "ac"] : ["default"]
+  readonly property var planRows: {
+    var rows = ["profile", "screensaver", "display", "lock", "sleep"]
+    rows.push("hibernate")
+    if (service && service.lidPresent) rows.push("lid")
+    return rows
+  }
+  readonly property var ruleKinds: batteryPresent ? ["low", "critical"] : []
+
+  // ---------- Hibernation ----------
+  readonly property bool hibernateUsable: !!service && service.suspendThenHibernateAvailable
+  // Shown in the Hibernate row instead of its dropdowns while it cannot be used.
+  readonly property string hibernateNote: {
+    if (!service || hibernateUsable) return ""
+    if (service.hibernateSetupStarted) return tr("omapowerplan.hibernate.restart")
+    var reason = service.hibernateReason
+    if (reason === "unknown") return ""
+    if (["not-set-up", "secure-boot", "unsupported", "sleep-disabled"].indexOf(reason) >= 0)
+      return tr("omapowerplan.hibernate." + reason)
+    return tr("omapowerplan.hibernate.unavailable")
+  }
+  readonly property bool hibernateCanSetUp: hibernateNote !== "" && service.hibernateSetupAvailable
+    && !service.hibernateSetupStarted
+  // systemd's sleep settings, when they do not match the plan.
+  readonly property var sleepConfig: service ? service.sleepConfigStatus : null
+  readonly property bool sleepConfigFixable: !!sleepConfig && sleepConfig.fixable === true
+  readonly property string sleepConfigNote: {
+    if (!hibernateUsable || !sleepConfig || !sleepConfig.known || sleepConfig.matches) return ""
+    if (!sleepConfig.fixable) return tr("omapowerplan.sleepConfig.blocked").arg(String(sleepConfig.blockedBy || ""))
+    if (sleepConfig.legacy) return tr("omapowerplan.sleepConfig.legacy")
+    return tr("omapowerplan.sleepConfig.pending")
+  }
+
+  function upowerStates() {
+    return {
+      Charging: UPowerDeviceState.Charging,
+      Discharging: UPowerDeviceState.Discharging,
+      FullyCharged: UPowerDeviceState.FullyCharged,
+      PendingCharge: UPowerDeviceState.PendingCharge
+    }
+  }
+
+  function batteryIcon() {
+    if (!batteryPresent) return "󰒲"
+    return PowerModel.batteryIcon(UPower.displayDevice, root.discharging, upowerStates(), root.chargeRateFresh, root.activeChargeLimit)
+  }
+
+  function modeLabel() {
+    return PowerModel.modeLabel(UPower.displayDevice, root.discharging, upowerStates(), root.tr, root.chargeRateFresh, root.activeChargeLimit)
+  }
+
+  // ---------- Labels ----------
+  function durationLabel(seconds) {
+    var value = Number(seconds)
+    if (!isFinite(value) || value <= 0) return tr("omapowerplan.off")
+    if (value < 60) return tr("omapowerplan.seconds").arg(Commons.I18n.formatNumber(Math.round(value)))
+    var minutes = value / 60
+    if (minutes < 60) {
+      var shown = minutes === Math.round(minutes) ? minutes : Math.round(minutes * 10) / 10
+      return strings.tn("omapowerplan.minutes", shown).arg(Commons.I18n.formatNumber(shown))
+    }
+    var hours = Math.round(minutes / 6) / 10
+    return strings.tn("omapowerplan.hours", hours).arg(Commons.I18n.formatNumber(hours))
+  }
+
+  // "System" leaves the lid to Omarchy and logind: name what they do there.
+  function lidLabel(action, column) {
+    var normalized = Model.normalizedLidAction(action)
+    if (normalized !== "system") return tr("omapowerplan.lid." + normalized)
+    var policy = root.lidPolicy
+    if (!policy) return tr("omapowerplan.lid.system")
+    var logind = String(policy[column === "ac" ? "ac" : "battery"] || "")
+    var names = { suspend: "sleep", sleep: "sleep", hibernate: "hibernate",
+      "suspend-then-hibernate": "sleepThenHibernate", "hybrid-sleep": "hybridSleep",
+      poweroff: "powerOff", lock: "lock", ignore: policy.locks ? "lock" : "screenOff" }
+    var name = names[logind]
+    return name ? tr("omapowerplan.lid.omarchy." + name) : tr("omapowerplan.lid.system")
+  }
+
+  function valueLabel(key, value, column) {
+    if (key === "lid") return lidLabel(value, column)
+    if (key === "profile") return PowerModel.profileLabel(value, root.tr)
+    if (key === "hibernate" && value === Model.hibernateLowBattery) return tr("omapowerplan.hibernate.lowBattery")
+    return durationLabel(value)
+  }
+
+  function rowLabel(key) { return tr("omapowerplan.row." + key) }
+
+  function columnLabel(column) {
+    if (column === "battery") return tr("power.onBattery")
+    if (column === "ac") return tr("omapowerplan.pluggedIn")
+    return tr("omapowerplan.default")
+  }
+
+  function columnIcon(column) {
+    if (column === "battery") return "󰁹"
+    if (column === "ac") return "󰚥"
+    return "󰒓"
+  }
+
+  function batteryActionLabel(action) { return tr("omapowerplan.action." + action) }
+
+  // ---------- Grid cells ----------
+  // Each cell shows what applies on its source. The file keeps defaults plus
+  // what differs; the helper folds a value both sources share into the default.
+  function profileSource(column) { return column === "default" ? "ac" : column }
+
+  function presetsFor(key, column) {
+    if (key === "screensaver") return Model.screensaverPresets
+    if (key === "display") return Model.displayPresets
+    if (key === "lock") return Model.lockPresets
+    if (key === "sleep") return Model.sleepPresets
+    if (key === "hibernate") {
+      // The delay is one system setting, chosen On battery: Plugged in can
+      // only turn it off, or follow On battery.
+      if (column === "ac") return [0]
+      // Low battery: systemd hibernates a sleeping laptop once its battery runs low.
+      var choices = batteryPresent ? [0, Model.hibernateLowBattery] : [0]
+      return choices.concat(Model.hibernatePresets.filter(function(value) { return value > 0 }))
+    }
+    return []
+  }
+
+  // ---------- The lid, when left to the system ----------
+  // logind's lid settings and Omarchy's lock on close (omapowerplan.py lid-policy).
+  property var lidPolicy: null
+  // What closing the lid does when docked with an external screen, which is
+  // nearly always plugged in. The Plugged in choice applies docked too, as in
+  // Windows: Omarchy's (logind ignores a docked lid), Nothing and Displays off
+  // leave clamshell mode; Sleep and Hibernate still act, which is said in the
+  // warning colour.
+  readonly property string dockedLidAction: {
+    if (planRows.indexOf("lid") < 0) return ""
+    var action = Model.normalizedLidAction(Model.effectiveConfig(config, batteryPresent ? "ac" : "default").lid)
+    if (action === "system") return lidPolicy && lidPolicy.docked === "ignore" ? "clamshell" : ""
+    if (action === "nothing" || action === "display") return "clamshell"
+    return action === "sleep" || action === "hibernate" ? action : ""
+  }
+  readonly property string dockedLidText: dockedLidAction === "clamshell" ? tr("omapowerplan.lid.docked")
+    : (dockedLidAction === "sleep" ? tr("omapowerplan.lid.dockedSleep")
+    : (dockedLidAction === "hibernate" ? tr("omapowerplan.lid.dockedHibernate") : ""))
+
+  // ---------- Below the low-battery rules ----------
+  // When UPower acts on its own (omapowerplan.py upower-policy), read on open.
+  property var upowerPolicy: null
+
+  readonly property bool lowRuleUsesSaver: {
+    var action = Model.batteryRule(config.lowBattery, "low").action
+    return action === "saver" || action === "saver-notify"
+  }
+  // The rules run only while the computer is awake. During a sleep Omapowerplan
+  // starts, suspend-then-hibernate covers the battery when Hibernate is on
+  // for the battery; a lid close left to the System is logind's plain suspend.
+  readonly property bool sleepHibernates: hibernateUsable && Model.effectiveConfig(config, "battery").hibernate !== 0
+  // Left to the system, closing the lid on battery is logind's action: a plain
+  // suspend (the usual one, also assumed while unread) never hibernates.
+  readonly property bool lidLeftToSystem: planRows.indexOf("lid") >= 0
+    && Model.normalizedLidAction(Model.effectiveConfig(config, "battery").lid) === "system"
+    && (!lidPolicy || ["suspend", "sleep"].indexOf(String(lidPolicy.battery)) >= 0)
+  readonly property string sleepCoverText: {
+    if (!hibernateUsable) return tr("omapowerplan.rules.sleep.noHibernate")
+    if (!sleepHibernates) return tr(lidLeftToSystem ? "omapowerplan.rules.sleep.uncoveredLid" : "omapowerplan.rules.sleep.uncovered")
+    return tr(lidLeftToSystem ? "omapowerplan.rules.sleep.coveredLid" : "omapowerplan.rules.sleep.covered")
+  }
+  readonly property string upowerText: {
+    var policy = root.upowerPolicy
+    if (!policy) return tr("omapowerplan.rules.upower.none")
+    var when = policy.usePercentage
+      ? tr("omapowerplan.rules.upower.atPercent").arg(Commons.I18n.formatNumber(Math.round(Number(policy.percentageAction) * 10) / 10) + "%")
+      : tr("omapowerplan.rules.upower.withTimeLeft").arg(durationLabel(policy.timeAction))
+    var actions = { poweroff: "powerOff", hibernate: "hibernate", hybridsleep: "hybridSleep",
+      sleep: "sleep", suspend: "sleep", ignore: "ignore" }
+    var name = actions[String(policy.action || "").toLowerCase()] || "unknown"
+    return tr("omapowerplan.rules.upower." + name).arg(when)
+  }
+
+  // ---------- The lock screen's own display-off ----------
+  // How long after locking the lock screen turns the displays off (seconds),
+  // or null when it keeps them on or could not be asked. Read on open.
+  property var lockBlankSeconds: null
+
+  // When the lock screen has turned the displays off on a source, or 0.
+  function displayCap(column) {
+    return Model.displayOffCap(Model.effectiveConfig(config, column).lock, lockBlankSeconds)
+  }
+
+  // "With the lock (6 min)": when the displays go off. A lock screen that
+  // blanks within seconds (Omarchy's own, 5 s) is named by the lock time.
+  function lockCapLabel(lockSeconds) {
+    var lock = Number(lockSeconds)
+    return durationLabel(lockBlankSeconds < 60 ? lock : lock + lockBlankSeconds)
+  }
+
+  // Plugged in follows On battery for hibernate unless it turns it off.
+  function followsBattery(key, column) {
+    return key === "hibernate" && column === "ac" && !Model.overrides(config, "ac", "hibernate")
+  }
+
+  function cellValue(key, column) {
+    if (key === "profile") return service ? service.profileFor(profileSource(column)) : ""
+    if (followsBattery(key, column)) return "default"
+    var value = Model.effectiveConfig(config, column)[key]
+    // Displays off past the lock screen's own blank changes nothing: say so.
+    if (key === "display" && Model.displayFollowsLock(value, displayCap(column))) return "lock"
+    return String(value)
+  }
+
+  // The quick picker: the profiles power-profiles-daemon offers.
+  readonly property var profileChoices: service ? service.availableProfiles : []
+
+  // A temporary override: the plan (the grid's Power profile row) is not
+  // changed, and its profile comes back at the next plug or unplug.
+  function setActiveProfile(profile) {
+    if (service && profile) service.overrideProfile(profile)
+  }
+
+  function cycleProfile() {
+    var names = root.profileChoices
+    if (!service || names.length === 0) return
+    var next = names[(names.indexOf(service.activeProfile) + 1) % names.length]
+    setActiveProfile(next)
+  }
+
+  function cellOptions(key, column) {
+    var options = []
+    if (key === "profile") {
+      var names = service && service.availableProfiles.length > 0
+        ? service.availableProfiles : ["power-saver", "balanced", "performance"]
+      for (var p = 0; p < names.length; p++)
+        options.push({ value: names[p], label: PowerModel.profileLabel(names[p], root.tr) })
+      return options
+    }
+    if (key === "hibernate" && column === "ac")
+      options.push({ value: "default", label: tr("omapowerplan.likeOnBattery").arg(valueLabel(key, cellValue(key, "battery"))) })
+    if (key === "lid") {
+      for (var l = 0; l < Model.lidActions.length; l++) {
+        var action = Model.lidActions[l]
+        if (action === "hibernate" && service && !service.hibernateAvailable && cellValue(key, column) !== action) continue
+        options.push({ value: action, label: lidLabel(action, column) })
+      }
+      return options
+    }
+    var presets = presetsFor(key, column)
+    var current = cellValue(key, column)
+    // Displays off offers only the times before the lock screen blanks them,
+    // then the lock itself.
+    var cap = key === "display" ? displayCap(column) : 0
+    if (cap > 0) presets = presets.filter(function(value) { return value > 0 && value < cap })
+    var seen = current === "lock"
+    for (var i = 0; i < presets.length; i++) {
+      options.push({ value: String(presets[i]), label: valueLabel(key, presets[i]) })
+      if (String(presets[i]) === current) seen = true
+    }
+    // A time not in the list (set earlier, from the command line or Sandman)
+    // stays selectable alongside the presets.
+    if (!seen && current !== "default")
+      options.push({ value: current, label: valueLabel(key, current === Model.hibernateLowBattery ? current : Number(current)) })
+    if (cap > 0)
+      options.push({ value: "lock", label: tr("omapowerplan.display.withLock").arg(lockCapLabel(Model.effectiveConfig(config, column).lock)) })
+    if (key !== "hibernate" || column !== "ac" && service && service.suspendThenHibernateAvailable)
+      options.push({ value: "custom", label: tr("omapowerplan.custom") })
+    return options
+  }
+
+  // A typed time, in seconds, or -1 when it cannot be used in this cell:
+  // unreadable, or a Displays off the lock screen would beat anyway.
+  function entrySeconds(key, column, text) {
+    var seconds = Model.parseTimeEntry(text)
+    if (seconds < 0) return -1
+    var cap = key === "display" ? displayCap(column) : 0
+    return cap > 0 && seconds >= cap ? -1 : seconds
+  }
+
+  function applyEntry(key, column, text) {
+    var seconds = entrySeconds(key, column, text)
+    if (!service || seconds < 0) return false
+    if (key === "hibernate") service.setHibernate(seconds, column)
+    else service.setTimeout(key, seconds, column)
+    endEntry()
+    return true
+  }
+
+  function endEntry() {
+    if (root.editCell === "") return
+    root.editCell = ""
+    if (root.opened && root.openPopups === 0 && panel.loadedContent) panel.loadedContent.forceActiveFocus()
+  }
+
+  function applyCell(key, column, value) {
+    if (!service) return
+    if (value === "custom") {
+      // The cell turns into a text field (see the grid).
+      root.editCell = key + ":" + column
+      return
+    }
+    if (value === "lock") {
+      // Leave it to the lock screen: Omapowerplan's own timer goes Off.
+      if (cellValue(key, column) !== "lock") service.setTimeout(key, 0, column)
+      return
+    }
+    if (key === "profile") service.setPowerProfile(profileSource(column), value)
+    else if (value === "default") service.inherit(key, column)
+    else if (key === "lid") service.setLid(value, column)
+    else if (key === "hibernate") service.setHibernate(value, column)
+    else service.setTimeout(key, Number(value), column)
+  }
+
+
+  function ruleOptions(kind, part) {
+    var options = []
+    if (part === "level") {
+      var levels = Model.batteryLevelPresets[kind]
+      var current = config[kind === "low" ? "lowBattery" : "criticalBattery"].level
+      if (levels.indexOf(current) < 0) levels = levels.concat([current]).sort(function(a, b) { return a - b })
+      for (var i = 0; i < levels.length; i++)
+        options.push({ value: String(levels[i]), label: Commons.I18n.formatNumber(levels[i]) + "%" })
+      return options
+    }
+    var actions = Model.batteryActions[kind]
+    for (var a = 0; a < actions.length; a++) {
+      if (actions[a] === "hibernate" && service && !service.hibernateAvailable && ruleValue(kind, part) !== "hibernate") continue
+      options.push({ value: actions[a], label: batteryActionLabel(actions[a]) })
+    }
+    return options
+  }
+
+  function ruleValue(kind, part) {
+    var rule = config[kind === "low" ? "lowBattery" : "criticalBattery"]
+    return part === "level" ? String(rule.level) : rule.action
+  }
+
+  function applyRule(kind, part, value) {
+    if (!service) return
+    if (part === "level") service.setBatteryRule(kind, Number(value), "")
+    else service.setBatteryRule(kind, -1, value)
+  }
+
+  readonly property string effectiveSummary: {
+    if (!service) return ""
+    var e = service.effective
+    var parts = [
+      PowerModel.profileLabel(service.activeProfile, root.tr),
+      rowLabel("screensaver") + " " + durationLabel(e.screensaver),
+      Model.displayFollowsLock(e.display, Model.displayOffCap(e.lock, lockBlankSeconds))
+        ? tr("omapowerplan.summary.displayWithLock").arg(lockCapLabel(e.lock))
+        : rowLabel("display") + " " + durationLabel(e.display),
+      rowLabel("lock") + " " + durationLabel(e.lock),
+      rowLabel("sleep") + " " + durationLabel(e.sleep)
+    ]
+    if (hibernateUsable)
+      parts.push(e.hibernate === Model.hibernateLowBattery
+        ? tr("omapowerplan.summary.hibernateLow") : rowLabel("hibernate") + " " + durationLabel(e.hibernate))
+    if (planRows.indexOf("lid") >= 0) parts.push(rowLabel("lid") + " " + lidLabel(e.lid, batteryPresent ? powerSource : "default"))
+    return parts.join(" · ")
+  }
+
+  // ---------- Keyboard cursor ----------
+  function navRows() {
+    var rows = []
+    if (profileChoices.length > 0) rows.push({ id: "profile", count: profileChoices.length })
+    if (limitSwitchShown) rows.push({ id: "limit", count: 1 })
+    if (batteryPresent && showTopUpButton) rows.push({ id: "topup", count: 1 })
+    for (var i = 0; i < planRows.length; i++) {
+      if (planRows[i] === "hibernate" && hibernateNote !== "") {
+        if (hibernateCanSetUp) rows.push({ id: "plan:hibernate", count: 1 })
+        continue
+      }
+      rows.push({ id: "plan:" + planRows[i], count: columns.length })
+    }
+    if (sleepConfigNote !== "" && sleepConfigFixable) rows.push({ id: "sleepConfig", count: 1 })
+    for (var k = 0; k < ruleKinds.length; k++) rows.push({ id: "rule:" + ruleKinds[k], count: 2 })
+    return rows
+  }
+
+  function moveCursor(dx, dy) {
+    var rows = navRows()
+    if (rows.length === 0) return
+    var index = -1
+    for (var i = 0; i < rows.length; i++) if (rows[i].id === focusRow) index = i
+    if (index < 0) {
+      focusRow = rows[0].id
+      // Land on the profile in use, as Omarchy's picker does.
+      focusCol = focusRow === "profile" && service ? Math.max(0, profileChoices.indexOf(service.activeProfile)) : 0
+      return
+    }
+    if (dy !== 0) index = Math.max(0, Math.min(rows.length - 1, index + (dy > 0 ? 1 : -1)))
+    focusRow = rows[index].id
+    focusCol = Math.max(0, Math.min(rows[index].count - 1, focusCol + dx))
+  }
+
+  function activateCursor() {
+    if (focusRow === "profile") { setActiveProfile(profileChoices[focusCol]); return }
+    if (focusRow === "limit") { toggleChargeLimit(); return }
+    if (focusRow === "topup") { toggleTopUpOnce(); return }
+    if (focusRow === "plan:hibernate" && hibernateCanSetUp) { service.setUpHibernation(); return }
+    if (focusRow === "sleepConfig") { service.applySleepConfig(); return }
+    var dropdown = root.dropdowns[focusRow + ":" + focusCol]
+    if (dropdown) dropdown.open()
+  }
+
+  function hasCursor(row, col) {
+    return root.cursorActive && root.focusRow === row && root.focusCol === col
+  }
+
+  function registerDropdown(id, item) {
+    var next = Object.assign({}, root.dropdowns)
+    if (item) next[id] = item
+    else delete next[id]
+    root.dropdowns = next
+  }
+
+  function popupChanged(isOpen) {
+    root.openPopups = Math.max(0, root.openPopups + (isOpen ? 1 : -1))
+    // Another dropdown opening ends a typed time; a closing one hands the
+    // keys back to the panel, unless "Custom…" just opened a text field.
+    if (isOpen) endEntry()
+    else if (root.editCell === "" && root.opened && panel.loadedContent) panel.loadedContent.forceActiveFocus()
+  }
+
+  // ---------- Battery state (from Omarchy's power panel) ----------
+  readonly property bool fullyCharged: {
+    var device = UPower.displayDevice
+    return device && device.isPresent && device.state === UPowerDeviceState.FullyCharged && !root.chargeThresholdActive
+  }
+  // Omapowerplan's power source, which also catches a charger UPower missed.
+  readonly property bool discharging: {
+    var device = UPower.displayDevice
+    if (!device || !device.isPresent) return false
+    return service ? service.onBattery : UPower.onBattery
+  }
+  // False from the moment external power arrives until the battery has had
+  // time to report a charge rate measured with it. Some batteries refresh
+  // the rate only every half minute, and until then it reads 0 W.
+  property bool chargeRateFresh: true
+  onDischargingChanged: {
+    chargeRateFresh = discharging
+    if (discharging) chargeRateSettle.stop()
+    else chargeRateSettle.restart()
+  }
+  Timer {
+    id: chargeRateSettle
+    interval: 90000
+    onTriggered: root.chargeRateFresh = true
+  }
+  readonly property bool chargeThresholdActive: {
+    var device = UPower.displayDevice
+    return PowerModel.chargeThresholdActive(device, root.discharging, upowerStates(), root.chargeRateFresh, root.activeChargeLimit)
+  }
+  readonly property bool batteryFull: fullyCharged || (!root.discharging && batteryFraction >= 1)
+  readonly property bool batteryFlowIdle: batteryFull || chargeThresholdActive
+  readonly property real batteryFraction: PowerModel.batteryFraction(UPower.displayDevice)
+  // Charging toward a limit only the kernel shows: Omarchy's time counts to
+  // 100%, so count to the limit here, as Omarchy does for limits it can read.
+  readonly property bool chargingToKernelLimit: root.limitKind === "kernel" && root.charging
+    && root.batteryFraction * 100 < root.firmwareLimitEnd
+  readonly property string timeToKernelLimit: {
+    if (!root.chargingToKernelLimit) return ""
+    var d = UPower.displayDevice
+    var rate = Math.abs(Number(d.changeRate || 0))
+    var left = Number(d.energyCapacity || 0) * root.firmwareLimitEnd / 100 - Number(d.energy || 0)
+    if (!(rate > 0.2) || !(left > 0)) return ""
+    var minutes = Math.max(1, Math.round(left / rate * 60))
+    var hours = Math.floor(minutes / 60)
+    if (hours === 0) return root.tr("power.durationMinutes").arg(Commons.I18n.formatNumber(minutes))
+    if (minutes % 60 === 0) return root.tr("power.durationHours").arg(Commons.I18n.formatNumber(hours))
+    return root.tr("power.durationHoursMinutes").arg(Commons.I18n.formatNumber(hours)).arg(Commons.I18n.formatNumber(minutes % 60))
+  }
+  readonly property bool charging: {
+    var d = UPower.displayDevice
+    return d && d.isPresent && !root.discharging && !root.batteryFlowIdle
+  }
+  readonly property color batteryFillColor: root.bar ? root.bar.foreground : Commons.Color.foreground
+
+  // Phrases shown in the hero status line, rotated while current flows.
+  readonly property var chargingPhrases: [1, 2, 3, 4, 5, 6, 7, 8, 9].map(function(n) { return root.tr("power.chargingPhrase" + n) })
+  readonly property var onBatteryPhrases: [1, 2, 3, 4, 5, 6, 7, 8, 9].map(function(n) { return root.tr("power.dischargingPhrase" + n) })
+  property int phraseIndex: 0
+  readonly property var activePhrases: {
+    if (fullyCharged) return []
+    if (charging) return chargingPhrases
+    if (discharging) return onBatteryPhrases
+    return []
+  }
+  readonly property bool rotatingPhrases: activePhrases.length > 0
+
+  function reading(raw) {
+    return PowerModel.localizeReading(raw, Commons.I18n.formatNumber)
+  }
+
+  readonly property string heroStatusText: {
+    if (chargeThresholdActive && batteryInfo.threshold)
+      return tr("power.holdingAt").arg(root.reading(batteryInfo.threshold))
+    if (chargeThresholdActive && limitKind === "kernel")
+      return tr("power.holdingAt").arg(Commons.I18n.formatNumber(firmwareLimitEnd) + "%")
+    if (fullyCharged) return tr("power.fullyCharged")
+    if (rotatingPhrases) return activePhrases[phraseIndex % activePhrases.length]
+    return modeLabel()
+  }
+
+  // The battery history chart, from the hourly tallies Omarchy's battery
+  // service saves. Third-party widgets cannot reach that service, so this
+  // reads its file; the hour in progress shows once Omarchy saves it.
+  property var usage: PowerModel.usageChart(null, 0)
+  FileView {
+    id: usageFile
+    path: Quickshell.env("HOME") + "/.local/state/omarchy/battery/usage.json"
+    printErrors: false
+    onLoaded: root.updateUsage()
+  }
+
+  function updateUsage() {
+    var tallies = null
+    try { tallies = JSON.parse(usageFile.text() || "{}") } catch (error) { tallies = null }
+    root.usage = PowerModel.usageChart(tallies, Math.floor(Date.now() / 1000))
+  }
+
+  function usageDuration(seconds) {
+    var minutes = Math.round(seconds / 60)
+    var h = Commons.I18n.formatNumber(Math.floor(minutes / 60))
+    var m = Commons.I18n.formatNumber(minutes % 60)
+    if (minutes < 60) return tr("power.durationMinutes").arg(m)
+    if (minutes % 60 === 0) return tr("power.durationHours").arg(h)
+    return tr("power.durationHoursMinutes").arg(h).arg(m)
+  }
+
+  function usageTime(seconds) {
+    return Qt.locale(Commons.I18n.formatLocale).toString(new Date(seconds * 1000), "HH:mm")
+  }
+
+  property bool batteryRefreshPending: false
+
+  function refreshBatteryInfo() {
+    if (!batteryPresent) return
+    if (batteryProc.running) {
+      batteryRefreshPending = true
+      return
+    }
+    batteryRefreshPending = false
+    batteryProc.running = true
+    if (!kernelLimitProc.running) kernelLimitProc.running = true
+  }
+
+  function refresh() {
+    if (!batteryPresent) return
+    refreshBatteryInfo()
+    usageFile.reload()
+  }
+
+  function updateBatteryInfo(raw) {
+    var next = PowerModel.parseKeyValue(raw)
+    // Keep last known good data if a refresh briefly returns nothing — happens
+    // around AC plug/unplug events. Avoids the section collapsing mid-transition.
+    if (Object.keys(next).length === 0) return
+    batteryInfo = next
+    if (!limitProc.running && next.limit_state) activeChargeLimit = next.limit_state
+  }
+
+  function setChargeLimit(mode) {
+    if (!mode || limitProc.running || !chargeLimitSupported) return
+    chargeLimitError = ""
+    activeChargeLimit = mode
+    if (mode === "off" && focusRow === "topup") focusRow = "limit"
+    limitProc.command = ["omarchy-battery-limit", mode]
+    limitProc.running = true
+  }
+
+  function toggleChargeLimit() { setChargeLimit(chargeLimitEnabled ? "off" : "on") }
+  function toggleTopUpOnce() { setChargeLimit(toppingUpOnce ? "on" : "once") }
+
+  function togglePercentage() {
+    root.settings = Object.assign({}, root.settings, { showPercentage: !root.showPercentage })
+    if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function")
+      root.bar.shell.updateEntryInline(root.moduleName, root.settings)
+  }
+
+  onOpenedChanged: {
+    if (!opened) {
+      root.editCell = ""
+      return
+    }
+    chargeLimitError = ""
+    refresh()
+    if (!lockStatusProc.running) lockStatusProc.running = true
+    if (batteryPresent && !upowerPolicyProc.running) upowerPolicyProc.running = true
+    if (planRows.indexOf("lid") >= 0 && !lidPolicyProc.running) lidPolicyProc.running = true
+    cursorActive = false
+    focusRow = ""
+    focusCol = 0
+    if (service) service.refresh()
+  }
+
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  Process {
+    id: kernelLimitProc
+    command: ["python3", root.helperPath, "charge-limit"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try { root.kernelLimit = JSON.parse(String(text)) || {} } catch (error) { root.kernelLimit = {} }
+      }
+    }
+  }
+
+  Process {
+    id: lidPolicyProc
+    command: ["python3", root.helperPath, "lid-policy"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try { root.lidPolicy = JSON.parse(String(text)) || null } catch (error) { root.lidPolicy = null }
+      }
+    }
+  }
+
+  Process {
+    id: upowerPolicyProc
+    command: ["python3", root.helperPath, "upower-policy"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try { root.upowerPolicy = JSON.parse(String(text)) || null } catch (error) { root.upowerPolicy = null }
+      }
+    }
+  }
+
+  // The lock screen's own display-off delay (see displayCap).
+  Process {
+    id: lockStatusProc
+    command: ["omarchy-shell", "lock", "status"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.lockBlankSeconds = Model.lockBlankSeconds(text)
+    }
+  }
+
+  Process {
+    id: batteryProc
+    command: ["omarchy-battery-status", "--shell"]
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.updateBatteryInfo(text) }
+    onExited: {
+      if (root.batteryRefreshPending) Qt.callLater(root.refreshBatteryInfo)
+    }
+  }
+
+  Process {
+    id: limitProc
+    onExited: function(exitCode) {
+      root.chargeLimitError = exitCode !== 0 ? root.tr("power.chargeLimitFailed") : ""
+      root.refreshBatteryInfo()
+    }
+  }
+
+  Timer { interval: 5000; running: root.opened && root.batteryPresent; repeat: true; onTriggered: root.refresh() }
+
+  // Rotate the status phrase while the panel is open and current flows. The
+  // text swap is wrapped in a fade so the changeover reads as one motion.
+  Timer {
+    interval: 2800
+    running: root.opened && root.rotatingPhrases
+    repeat: true
+    onTriggered: phraseSwap.restart()
+  }
+
+  SequentialAnimation {
+    id: phraseSwap
+    PropertyAnimation {
+      target: panel.loadedContent ? panel.loadedContent.heroStatus : null; property: "opacity"
+      to: 0.0; duration: Style.duration(150); easing.type: Easing.OutCubic
+    }
+    ScriptAction {
+      script: {
+        var n = root.activePhrases.length
+        if (n > 0) root.phraseIndex = (root.phraseIndex + 1) % n
+      }
+    }
+    PropertyAnimation {
+      target: panel.loadedContent ? panel.loadedContent.heroStatus : null; property: "opacity"
+      to: 1.0; duration: Style.duration(200); easing.type: Easing.OutCubic
+    }
+  }
+
+  onRotatingPhrasesChanged: {
+    if (!root.rotatingPhrases) {
+      phraseSwap.stop()
+      if (panel.loadedContent) panel.loadedContent.heroStatus.opacity = 1.0
+    }
+  }
+
+  BarIconButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    text: root.batteryIcon()
+    labelText: root.batteryPresent && root.showPercentage && !vertical
+      ? Commons.I18n.formatNumber(Math.round(root.batteryFraction * 100)) + "%" : ""
+    tooltipText: ""
+    onPressed: function(b) {
+      if (b === Qt.RightButton && root.batteryPresent) root.togglePercentage()
+      else if (b === Qt.MiddleButton) root.cycleProfile()
+      else root.toggle()
+    }
+  }
+
+  KeyboardPanel {
+    id: panel
+    anchorItem: button
+    owner: root
+    bar: root.bar
+    open: root.opened
+    focusTarget: panel.loadedContent
+    contentWidth: panel.fittedContentWidth(Style.space(root.batteryPresent ? 540 : 420))
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
+
+    content: PanelKeyCatcher {
+      id: keyCatcher
+      property alias heroStatus: heroStatus
+      anchors.fill: parent
+      implicitHeight: column.implicitHeight
+      blocked: root.openPopups > 0 || root.editCell !== ""
+      onMoveRequested: function(dx, dy) {
+        if (!root.cursorActive) { root.cursorActive = true; root.moveCursor(0, 0); return }
+        root.moveCursor(dx, dy)
+      }
+      onActivateRequested: if (root.cursorActive) root.activateCursor()
+      onCloseRequested: root.close()
+      onTabRequested: function(direction) { root.switchPanel(direction) }
+
+      Flickable {
+        id: flick
+        anchors.fill: parent
+        contentWidth: width
+        contentHeight: column.implicitHeight
+        clip: contentHeight > height
+        boundsBehavior: Flickable.StopAtBounds
+        interactive: contentHeight > height
+
+        Column {
+          id: column
+          width: flick.width
+          spacing: Style.space(14)
+
+          // ---------- Hero: battery icon · title/status · percentage ----------
+          Item {
+            visible: root.batteryPresent
+            width: parent.width
+            implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight, heroPercent.implicitHeight)
+
+            Text {
+              id: heroIcon
+              textFormat: Text.PlainText
+              text: root.batteryIcon()
+              color: root.bar.foreground
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.display
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Column {
+              id: heroLabels
+              anchors.left: heroIcon.right
+              anchors.leftMargin: Style.heroTitleInset(heroIcon.width)
+              anchors.right: heroPercent.left
+              anchors.rightMargin: Style.space(10)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(2)
+
+              Text {
+                text: root.tr("power.battery")
+                textFormat: Text.PlainText
+                color: root.bar.foreground
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.title
+                font.bold: true
+                elide: Text.ElideRight
+                width: parent.width
+              }
+
+              Text {
+                id: heroStatus
+                textFormat: Text.PlainText
+                text: root.heroStatusText.toUpperCase()
+                color: Qt.darker(root.bar.foreground, 1.4)
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                font.letterSpacing: 1.2
+                elide: Text.ElideRight
+                width: parent.width
+              }
+            }
+
+            Text {
+              id: heroPercent
+              textFormat: Text.PlainText
+              text: root.reading(root.batteryInfo.percentage)
+                || (root.batteryPresent ? Commons.I18n.formatNumber(Math.round(root.batteryFraction * 100)) + "%" : "—")
+              color: root.bar.foreground
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.displayLarge
+              font.bold: true
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+            }
+          }
+
+          // ---------- Battery progress bar (+ optional charge limit tick) ----------
+          Item {
+            visible: root.batteryPresent
+            width: parent.width
+            implicitHeight: Style.space(12)
+
+            Rectangle {
+              id: barTrack
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              height: Style.space(8)
+              radius: height / 2
+              color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.12)
+            }
+
+            Rectangle {
+              anchors.left: barTrack.left
+              anchors.verticalCenter: barTrack.verticalCenter
+              height: barTrack.height
+              radius: barTrack.radius
+              color: root.batteryFillColor
+              width: Math.max(barTrack.height, barTrack.width * root.batteryFraction)
+
+              Behavior on width { NumberAnimation { duration: Style.duration(320); easing.type: Easing.OutCubic } }
+
+              // Subtle pulse while charging — energy flowing in.
+              SequentialAnimation on opacity {
+                running: root.charging && !root.fullyCharged && root.opened && !Style.reduceMotion
+                loops: Animation.Infinite
+                alwaysRunToEnd: true
+                NumberAnimation { from: 1.0; to: 0.55; duration: Style.duration(950); easing.type: Easing.InOutSine }
+                NumberAnimation { from: 0.55; to: 1.0; duration: Style.duration(950); easing.type: Easing.InOutSine }
+              }
+            }
+
+            Rectangle {
+              visible: opacity > 0
+              width: Math.max(2, Style.space(2))
+              height: barTrack.height + Style.space(4)
+              radius: 1
+              x: Math.round(barTrack.width * (LayoutMirroring.enabled ? 1 - root.limitTickFraction : root.limitTickFraction)) - width / 2
+              anchors.verticalCenter: barTrack.verticalCenter
+              color: root.bar.foreground
+              opacity: root.limitTickFraction > 0 ? 0.65 : 0
+            }
+          }
+
+          // ---------- Stats (+ optional shallow-sleep warning) ----------
+          Column {
+            visible: root.batteryPresent && root.batteryInfo.percentage !== undefined
+            width: parent.width
+            spacing: Style.space(8)
+
+            Row {
+              width: parent.width
+              spacing: Style.space(20)
+
+              Column {
+                width: (parent.width - parent.spacing) / 2
+                spacing: Style.spacing.labelGap
+                InfoPair { label: root.tr("power.batterySize"); value: root.reading(root.batteryInfo.size) }
+                InfoPair {
+                  visible: !!root.batteryInfo.health
+                  label: root.tr("power.batteryHealth")
+                  value: root.reading(root.batteryInfo.health)
+                }
+              }
+
+              Column {
+                width: (parent.width - parent.spacing) / 2
+                spacing: Style.spacing.labelGap
+                InfoPair {
+                  label: root.chargeThresholdActive ? root.tr("power.chargeLimit")
+                    : (root.discharging ? root.tr("power.timeLeft")
+                    : (root.chargingToKernelLimit ? root.tr("omapowerplan.timeTo").arg(Commons.I18n.formatNumber(root.firmwareLimitEnd) + "%") : root.tr("power.timeToFull")))
+                  value: root.chargeThresholdActive ? (root.reading(root.batteryInfo.threshold) || (root.showFirmwareLimit ? Commons.I18n.formatNumber(root.firmwareLimitEnd) + "%" : "-"))
+                    : (root.batteryFlowIdle ? "-" : (root.chargingToKernelLimit ? (root.timeToKernelLimit || "—") : (root.batteryInfo.time || "—")))
+                }
+                InfoPair {
+                  label: root.chargeThresholdActive ? root.tr("power.batteryState") : (root.discharging ? root.tr("power.discharging") : root.tr("power.charging"))
+                  value: root.chargeThresholdActive ? root.tr("power.holding") : (root.batteryFull ? "-" : root.reading(root.batteryInfo.rate))
+                }
+                Item {
+                  visible: root.sleepShort !== ""
+                  width: parent.width
+                  implicitHeight: sleepPair.implicitHeight
+
+                  InfoPair {
+                    id: sleepPair
+                    label: root.tr("power.lastSleep")
+                    value: root.sleepShort
+                    valueColor: root.sleepLowS0ix ? Commons.Color.warning : root.bar.foreground
+                  }
+
+                  MouseArea {
+                    id: sleepMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                  }
+
+                  PanelToolTip {
+                    visible: root.sleepTooltip !== "" && sleepMouse.containsMouse
+                    text: root.sleepTooltip
+                    fontFamily: root.bar.fontFamily
+                  }
+                }
+              }
+            }
+
+            Row {
+              visible: root.sleepLowS0ix
+              width: parent.width
+              spacing: Style.space(6)
+
+              Text {
+                id: s0ixWarnIcon
+                text: "󰀦"
+                textFormat: Text.PlainText
+                color: Commons.Color.warning
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.caption
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Text {
+                text: root.tr("power.shallowSleep").arg(root.reading(root.batteryInfo.sleep_s0ix))
+                textFormat: Text.PlainText
+                color: Commons.Color.warning
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
+                width: parent.width - s0ixWarnIcon.implicitWidth - parent.spacing
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+          }
+
+          // ---------- Power profile (Omarchy's picker, from its power panel) ----------
+          PanelSeparator {
+            visible: root.profileChoices.length > 0
+            foreground: root.bar.foreground
+          }
+
+          Column {
+            visible: root.profileChoices.length > 0
+            width: parent.width
+            spacing: Style.space(10)
+
+            PanelSectionHeader {
+              text: root.tr("power.powerProfile")
+              foreground: root.bar.foreground
+              fontFamily: root.bar.fontFamily
+            }
+
+            Row {
+              id: profileRow
+              width: parent.width
+              spacing: Style.space(6)
+
+              readonly property real cellWidth: root.profileChoices.length > 0
+                ? (width - spacing * (root.profileChoices.length - 1)) / root.profileChoices.length
+                : 0
+
+              Repeater {
+                model: root.profileChoices
+                Button {
+                  required property var modelData
+                  required property int index
+                  width: profileRow.cellWidth
+                  iconText: PowerModel.profileIcon(String(modelData))
+                  iconSize: Style.font.title
+                  text: PowerModel.profileLabel(modelData, root.tr)
+                  fontSize: Style.font.bodySmall
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  horizontalPadding: Style.spacing.controlPaddingX
+                  verticalPadding: Style.spacing.controlPaddingY + Style.space(2)
+                  bordered: true
+                  active: !!root.service && root.service.activeProfile === modelData
+                  hasCursor: root.hasCursor("profile", index)
+                  onClicked: root.setActiveProfile(modelData)
+                  onHovered: function(h) {
+                    if (h) {
+                      root.cursorActive = true
+                      root.focusRow = "profile"
+                      root.focusCol = index
+                    }
+                  }
+                }
+              }
+            }
+
+            InfoLabel {
+              visible: !!root.service && root.service.profileOverridden
+              width: parent.width
+              wrapMode: Text.WordWrap
+              // Changed for now: say what the plan uses here, and when it is back.
+              text: root.service
+                ? root.tr("omapowerplan.profile.temporary." + (root.batteryPresent ? root.powerSource : "default"))
+                  .arg(PowerModel.profileLabel(root.service.planProfile, root.tr))
+                : ""
+            }
+          }
+
+          // ---------- Last 24 hours: level, external power, screen-on time ----------
+          PanelSeparator {
+            visible: root.batteryPresent
+            foreground: root.bar.foreground
+          }
+
+          Column {
+            id: usageSection
+            visible: root.batteryPresent
+            width: parent.width
+            spacing: Style.space(10)
+
+            readonly property int hoveredIndex: chartMouse.containsMouse
+              ? Math.max(0, Math.min(23, Math.floor(chartMouse.mouseX / usageChart.slot))) : -1
+            readonly property var hovered: hoveredIndex >= 0 ? root.usage.columns[hoveredIndex] : null
+
+            PanelSectionHeader {
+              text: root.tr("power.batteryHistory")
+              foreground: root.bar.foreground
+              fontFamily: root.bar.fontFamily
+            }
+
+            // One column per hour, oldest first in every language: the level as
+            // a bar (dimmed where it is only the line between two readings) over
+            // a strip for the part of the hour on external power.
+            Item {
+              id: usageChart
+              width: parent.width
+              implicitHeight: levelHeight + Style.space(3) + stripHeight
+
+              readonly property real slot: width / 24
+              readonly property int levelHeight: Style.space(36)
+              readonly property int stripHeight: Style.space(3)
+
+              Repeater {
+                model: root.usage.columns
+
+                Item {
+                  id: hourColumn
+                  required property var modelData
+                  required property int index
+
+                  x: Math.round(index * usageChart.slot)
+                  width: Math.round((index + 1) * usageChart.slot) - x - 1
+                  height: usageChart.implicitHeight
+
+                  Rectangle {
+                    visible: usageSection.hoveredIndex === hourColumn.index
+                    x: -1
+                    y: -Style.space(2)
+                    width: parent.width + 2
+                    height: parent.height + Style.space(4)
+                    radius: Style.space(2)
+                    color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.14)
+                  }
+
+                  Rectangle {
+                    visible: hourColumn.modelData.level >= 0
+                    width: parent.width
+                    height: Math.max(1, Math.round(usageChart.levelHeight * hourColumn.modelData.level / 100))
+                    y: usageChart.levelHeight - height
+                    radius: 1
+                    color: root.bar.foreground
+                    opacity: hourColumn.modelData.measured ? 0.9 : 0.3
+                  }
+
+                  Rectangle {
+                    y: usageChart.implicitHeight - height
+                    width: parent.width
+                    height: usageChart.stripHeight
+                    color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.12)
+
+                    Rectangle {
+                      width: Math.round(parent.width * hourColumn.modelData.plugged / 3600)
+                      height: parent.height
+                      color: Style.selectedStateColor(root.bar.foreground, Commons.Color.accent)
+                    }
+                  }
+                }
+              }
+
+              MouseArea {
+                id: chartMouse
+                anchors.fill: parent
+                hoverEnabled: true
+              }
+
+              PanelToolTip {
+                visible: usageSection.hovered !== null
+                delay: 0
+                fontFamily: root.bar.fontFamily
+                x: Math.max(0, Math.min(usageChart.width - width, (usageSection.hoveredIndex + 0.5) * usageChart.slot - width / 2))
+                y: -height - Style.space(6)
+                text: {
+                  var hour = usageSection.hovered
+                  if (!hour) return ""
+                  var from = root.usageTime(hour.start)
+                  var to = root.usageTime(hour.start + 3600)
+                  var change = Math.abs(hour.change) < 9.95 ? Math.round(hour.change * 10) / 10 : Math.round(hour.change)
+                  if (hour.level < 0 || change === 0) return root.tr("power.usageHourEmpty").arg(from).arg(to)
+                  return (change > 0 ? root.tr("power.usageHourGained") : root.tr("power.usageHourUsed"))
+                    .arg(from).arg(to).arg(Commons.I18n.formatNumber(Math.abs(change), change % 1 === 0 ? 0 : 1) + "%")
+                }
+              }
+            }
+
+            Row {
+              width: parent.width
+              spacing: Style.space(20)
+
+              InfoPair {
+                width: (parent.width - parent.spacing) / 2
+                label: root.tr("power.screenOn")
+                value: root.usageDuration(root.usage.screen)
+              }
+
+              InfoPair {
+                width: (parent.width - parent.spacing) / 2
+                label: root.tr("power.batteryUsed")
+                value: Commons.I18n.formatNumber(Math.round(root.usage.used)) + "%"
+              }
+            }
+          }
+
+          // ---------- Battery saver: charge limit toggle (+ one-time top-up) ----------
+          PanelSeparator {
+            visible: root.batteryPresent && (root.chargeLimitSupported || root.showFirmwareLimit)
+            foreground: root.bar.foreground
+          }
+
+          Column {
+            visible: root.batteryPresent && (root.chargeLimitSupported || root.showFirmwareLimit)
+            width: parent.width
+            spacing: Style.space(10)
+
+            PanelSectionHeader {
+              text: root.tr("power.batterySaver")
+              foreground: root.bar.foreground
+              fontFamily: root.bar.fontFamily
+            }
+
+            Column {
+              width: parent.width
+              spacing: Style.spacing.labelGap
+
+              Item {
+                visible: root.limitSwitchShown
+                width: parent.width
+                implicitHeight: limitLabel.implicitHeight
+
+                InfoLabel {
+                  id: limitLabel
+                  text: root.limitSwitchLabel
+                  elide: Text.ElideRight
+                  anchors.left: parent.left
+                  anchors.right: limitSwitch.left
+                  anchors.rightMargin: Style.space(8)
+                }
+
+                ToggleSwitch {
+                  id: limitSwitch
+                  checked: root.chargeLimitEnabled
+                  busy: limitProc.running
+                  trackHeight: Math.round(limitLabel.font.pixelSize * 1.2)
+                  cursorPad: Style.space(3)
+                  hasCursor: root.hasCursor("limit", 0)
+                  foreground: root.bar.foreground
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  onHovered: function(h) {
+                    if (h) {
+                      root.cursorActive = true
+                      root.focusRow = "limit"
+                      root.focusCol = 0
+                    }
+                  }
+                  onToggled: root.toggleChargeLimit()
+                }
+              }
+
+              Item {
+                id: topUpClip
+                width: parent.width
+                clip: height < topUpRow.implicitHeight
+                visible: height > 0
+                height: root.showTopUpButton ? topUpRow.implicitHeight : 0
+                opacity: root.showTopUpButton ? 1 : 0
+
+                Behavior on height {
+                  NumberAnimation { duration: Style.duration(140); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+                }
+                Behavior on opacity {
+                  NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
+                }
+
+                Item {
+                  id: topUpRow
+                  width: parent.width
+                  implicitHeight: topUpLabel.implicitHeight
+
+                  InfoLabel {
+                    id: topUpLabel
+                    text: root.limitIsMode ? root.tr("omapowerplan.limit.mode.topUp") : root.tr("power.topUpOnce")
+                    font.italic: true
+                    elide: Text.ElideRight
+                    anchors.left: parent.left
+                    anchors.right: topUpSwitch.left
+                    anchors.rightMargin: Style.space(8)
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  ToggleSwitch {
+                    id: topUpSwitch
+                    checked: root.toppingUpOnce
+                    busy: limitProc.running
+                    interactive: false
+                    cursorRing: true
+                    trackHeight: Math.round(limitLabel.font.pixelSize * 1.2)
+                    cursorPad: Style.space(3)
+                    hasCursor: root.hasCursor("topup", 0)
+                    foreground: root.bar.foreground
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  MouseArea {
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onContainsMouseChanged: {
+                      if (containsMouse) {
+                        root.cursorActive = true
+                        root.focusRow = "topup"
+                        root.focusCol = 0
+                      }
+                    }
+                    onClicked: root.toggleTopUpOnce()
+                  }
+                }
+              }
+
+              // What the switch does on this laptop, in its current state.
+              InfoLabel {
+                visible: root.limitDescription !== ""
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: root.limitDescription
+              }
+
+              InfoLabel {
+                visible: root.firmwareLimitText !== ""
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: root.firmwareLimitText
+              }
+            }
+
+            Text {
+              visible: root.chargeLimitError !== ""
+              text: root.chargeLimitError
+              textFormat: Text.PlainText
+              color: Commons.Color.urgent
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
+              width: parent.width
+            }
+          }
+
+          // ---------- Power plan: one column per power source ----------
+          PanelSeparator {
+            visible: root.batteryPresent
+            foreground: root.bar.foreground
+          }
+
+          Column {
+            id: planSection
+            width: parent.width
+            spacing: Style.space(8)
+
+            // Wide enough for the longest row label (here and in the battery
+            // rules below), up to a third of the panel.
+            readonly property real labelWidth: {
+              var texts = root.planRows.map(function(key) { return root.rowLabel(key) })
+                .concat(root.ruleKinds.map(function(kind) { return root.tr("omapowerplan.rule." + kind) }))
+              var widest = 0
+              for (var i = 0; i < texts.length; i++) widest = Math.max(widest, labelMetrics.advanceWidth(texts[i]))
+              return Math.min(width / 3, Math.max(Style.space(104), Math.ceil(widest) + Style.space(6)))
+            }
+            readonly property real gap: Style.space(6)
+            readonly property real cellWidth: (width - labelWidth - gap * root.columns.length) / root.columns.length
+
+            // Measures the row labels in the font they are drawn in.
+            InfoLabel { id: labelProbe; visible: false }
+            FontMetrics { id: labelMetrics; font: labelProbe.font }
+
+            PanelSectionHeader {
+              text: root.tr("omapowerplan.powerPlan")
+              foreground: root.bar.foreground
+              fontFamily: root.bar.fontFamily
+            }
+
+            Row {
+              visible: root.columns.length > 1
+              spacing: planSection.gap
+
+              Item { width: planSection.labelWidth; height: 1 }
+
+              Repeater {
+                model: root.columns
+
+                Column {
+                  id: columnHead
+                  required property string modelData
+                  readonly property bool current: modelData === root.powerSource
+                  width: planSection.cellWidth
+                  spacing: Style.space(2)
+
+                  Text {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    textFormat: Text.PlainText
+                    text: root.columnIcon(columnHead.modelData)
+                    color: columnHead.current ? Commons.Color.accent : root.bar.foreground
+                    font.family: root.bar.fontFamily
+                    font.pixelSize: Style.font.title
+                  }
+
+                  Text {
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
+                    textFormat: Text.PlainText
+                    text: root.columnLabel(columnHead.modelData)
+                    color: root.bar.foreground
+                    font.family: root.bar.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    font.bold: columnHead.current
+                    elide: Text.ElideRight
+                  }
+
+                }
+              }
+            }
+
+            Repeater {
+              model: root.planRows
+
+              Row {
+                id: planRow
+                required property string modelData
+                readonly property string rowKey: modelData
+                readonly property string note: rowKey === "hibernate" ? root.hibernateNote : ""
+                spacing: planSection.gap
+
+                InfoLabel {
+                  width: planSection.labelWidth
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.rowLabel(planRow.rowKey)
+                  opacity: 0.85
+                  elide: Text.ElideRight
+                }
+
+                // Why the row cannot be used, and Omarchy's setup when it can help.
+                Item {
+                  visible: planRow.note !== ""
+                  width: planSection.width - planSection.labelWidth - planSection.gap
+                  height: Style.space(26)
+
+                  InfoLabel {
+                    anchors.left: parent.left
+                    anchors.right: setUpButton.visible ? setUpButton.left : parent.right
+                    anchors.rightMargin: Style.space(8)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: planRow.note
+                    font.italic: true
+                    elide: Text.ElideRight
+                  }
+
+                  Button {
+                    id: setUpButton
+                    visible: planRow.rowKey === "hibernate" && root.hibernateCanSetUp
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.tr("omapowerplan.setUp")
+                    fontSize: Style.font.bodySmall
+                    foreground: root.bar.foreground
+                    fontFamily: root.bar.fontFamily
+                    bordered: true
+                    hasCursor: root.hasCursor("plan:hibernate", 0)
+                    onHovered: function(h) {
+                      if (!h) return
+                      root.cursorActive = true
+                      root.focusRow = "plan:hibernate"
+                      root.focusCol = 0
+                    }
+                    onClicked: root.service.setUpHibernation()
+                  }
+                }
+
+                Repeater {
+                  model: planRow.note === "" ? root.columns : []
+
+                  Item {
+                    id: cell
+                    required property string modelData
+                    required property int index
+                    readonly property string column: modelData
+                    readonly property bool editing: root.editCell === planRow.rowKey + ":" + cell.column
+                    width: planSection.cellWidth
+                    height: Style.space(26)
+
+                    // After "Custom…": type the time here. Enter sets it,
+                    // Esc or clicking elsewhere leaves the cell as it was.
+                    TextField {
+                      id: entryField
+                      visible: cell.editing
+                      anchors.fill: parent
+                      verticalPadding: 0
+                      trailingPadding: enterSign.width + Style.space(6)
+                      placeholderText: root.tr("omapowerplan.customHint")
+                      foreground: text !== "" && root.entrySeconds(planRow.rowKey, cell.column, text) < 0
+                        ? Commons.Color.warning : root.bar.foreground
+                      font.family: root.bar.fontFamily
+                      font.pixelSize: Style.font.bodySmall
+                      // Focus arrives once the dropdown's popup has closed and
+                      // handed focus back; only a loss after that ends the entry.
+                      property bool armed: false
+                      onVisibleChanged: {
+                        armed = false
+                        if (!visible) return
+                        text = ""
+                        Qt.callLater(forceActiveFocus)
+                      }
+                      onActiveFocusChanged: {
+                        if (activeFocus) armed = true
+                        else if (armed && cell.editing) root.endEntry()
+                      }
+                      onAccepted: root.applyEntry(planRow.rowKey, cell.column, text)
+                      Keys.onEscapePressed: root.endEntry()
+                    }
+
+                    Timer {
+                      interval: 80
+                      running: cell.editing && !entryField.armed
+                      onTriggered: entryField.forceActiveFocus()
+                    }
+
+                    // The Enter sign: lit once the text is a usable time,
+                    // and a click sets it like Enter does.
+                    Text {
+                      id: enterSign
+                      readonly property bool ready: entryField.text !== ""
+                        && root.entrySeconds(planRow.rowKey, cell.column, entryField.text) >= 0
+                      visible: cell.editing
+                      anchors.right: parent.right
+                      anchors.rightMargin: Style.space(8)
+                      anchors.verticalCenter: parent.verticalCenter
+                      textFormat: Text.PlainText
+                      text: "\u{F0311}"
+                      color: ready ? Commons.Color.accent : root.bar.foreground
+                      opacity: ready ? 1 : 0.4
+                      font.family: root.bar.fontFamily
+                      font.pixelSize: Style.font.body
+
+                      MouseArea {
+                        anchors.fill: parent
+                        anchors.margins: -Style.space(4)
+                        cursorShape: enterSign.ready ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: root.applyEntry(planRow.rowKey, cell.column, entryField.text)
+                      }
+                    }
+
+                    Dropdown {
+                      id: cellDropdown
+                      visible: !cell.editing
+                      anchors.fill: parent
+                      showLabel: false
+                      rowHeight: Style.space(26)
+                      popupRowHeight: Style.space(26)
+                      options: root.cellOptions(planRow.rowKey, cell.column)
+                      foreground: root.bar.foreground
+                      fontFamily: root.bar.fontFamily
+                      hasCursor: root.hasCursor("plan:" + planRow.rowKey, cell.index)
+                      onHovered: function(h) {
+                        if (!h) return
+                        root.cursorActive = true
+                        root.focusRow = "plan:" + planRow.rowKey
+                        root.focusCol = cell.index
+                      }
+                      onChanged: function(v) {
+                        root.applyCell(planRow.rowKey, cell.column, v)
+                        // "Custom…" is not a value: the cell keeps its own.
+                        if (v === "custom") Qt.callLater(function() { cellDropdown.value = root.cellValue(planRow.rowKey, cell.column) })
+                      }
+                      onPopupOpenChanged: root.popupChanged(popupOpen)
+                      Component.onCompleted: root.registerDropdown("plan:" + planRow.rowKey + ":" + cell.index, cellDropdown)
+                      Component.onDestruction: root.registerDropdown("plan:" + planRow.rowKey + ":" + cell.index, null)
+
+                      // Dropdown assigns `value` itself on a pick, which would
+                      // break a plain binding.
+                      Binding {
+                        target: cellDropdown
+                        property: "value"
+                        value: root.cellValue(planRow.rowKey, cell.column)
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            // systemd's sleep settings do not match the plan yet.
+            Item {
+              visible: root.sleepConfigNote !== ""
+              width: parent.width
+              implicitHeight: Math.max(sleepConfigText.implicitHeight, applyButton.visible ? applyButton.implicitHeight : 0)
+
+              Text {
+                id: sleepConfigText
+                anchors.left: parent.left
+                anchors.right: applyButton.visible ? applyButton.left : parent.right
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                text: "󰀦  " + root.sleepConfigNote
+                color: Commons.Color.warning
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+
+              Button {
+                id: applyButton
+                visible: root.sleepConfigFixable
+                enabled: !root.service || !root.service.applyingSleepConfig
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.tr("omapowerplan.apply")
+                fontSize: Style.font.bodySmall
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                bordered: true
+                hasCursor: root.hasCursor("sleepConfig", 0)
+                onHovered: function(h) {
+                  if (!h) return
+                  root.cursorActive = true
+                  root.focusRow = "sleepConfig"
+                  root.focusCol = 0
+                }
+                onClicked: root.service.applySleepConfig()
+              }
+            }
+
+            // While a time is being typed into a cell.
+            InfoLabel {
+              visible: root.dockedLidText !== "" && root.editCell === ""
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: root.dockedLidText
+              color: root.dockedLidAction === "clamshell" ? root.bar.foreground : Commons.Color.warning
+              opacity: root.dockedLidAction === "clamshell" ? 0.6 : 1
+            }
+
+            InfoLabel {
+              visible: root.editCell !== ""
+              width: parent.width
+              text: root.tr("omapowerplan.customKeys")
+            }
+
+            // What applies right now.
+            Rectangle {
+              width: parent.width
+              implicitHeight: effectiveText.implicitHeight + Style.space(16)
+              radius: Style.cornerRadius
+              color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.06)
+
+              Text {
+                id: effectiveText
+                anchors.fill: parent
+                anchors.margins: Style.space(8)
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                text: root.tr("omapowerplan.inEffect").arg(root.columnLabel(root.batteryPresent ? root.powerSource : "default"))
+                  + " " + root.effectiveSummary
+                color: root.bar.foreground
+                opacity: 0.75
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+
+            Text {
+              visible: text !== ""
+              width: parent.width
+              wrapMode: Text.Wrap
+              textFormat: Text.PlainText
+              text: root.service ? (root.service.lastError || root.service.profileError) : ""
+              color: Commons.Color.urgent
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+          }
+
+          // ---------- When the battery runs low ----------
+          PanelSeparator {
+            visible: root.batteryPresent
+            foreground: root.bar.foreground
+          }
+
+          Column {
+            id: rulesSection
+            visible: root.batteryPresent
+            width: parent.width
+            spacing: Style.space(8)
+
+            readonly property real labelWidth: planSection.labelWidth
+            readonly property real gap: planSection.gap
+            readonly property real levelWidth: planSection.cellWidth
+            readonly property real actionWidth: width - labelWidth - levelWidth - gap * 2
+
+            PanelSectionHeader {
+              text: root.tr("omapowerplan.lowBattery")
+              foreground: root.bar.foreground
+              fontFamily: root.bar.fontFamily
+            }
+
+            Repeater {
+              model: root.ruleKinds
+
+              Row {
+                id: ruleRow
+                required property string modelData
+                readonly property string kind: modelData
+                spacing: rulesSection.gap
+
+                InfoLabel {
+                  width: rulesSection.labelWidth
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.tr("omapowerplan.rule." + ruleRow.kind)
+                  opacity: 0.85
+                  elide: Text.ElideRight
+                }
+
+                Repeater {
+                  model: ["level", "action"]
+
+                  Dropdown {
+                    id: ruleDropdown
+                    required property string modelData
+                    required property int index
+                    width: index === 0 ? rulesSection.levelWidth : rulesSection.actionWidth
+                    height: Style.space(26)
+                    showLabel: false
+                    rowHeight: Style.space(26)
+                    popupRowHeight: Style.space(26)
+                    options: root.ruleOptions(ruleRow.kind, modelData)
+                    foreground: root.bar.foreground
+                    fontFamily: root.bar.fontFamily
+                    hasCursor: root.hasCursor("rule:" + ruleRow.kind, index)
+                    onHovered: function(h) {
+                      if (!h) return
+                      root.cursorActive = true
+                      root.focusRow = "rule:" + ruleRow.kind
+                      root.focusCol = ruleDropdown.index
+                    }
+                    onChanged: function(v) { root.applyRule(ruleRow.kind, ruleDropdown.modelData, v) }
+                    onPopupOpenChanged: root.popupChanged(popupOpen)
+                    Component.onCompleted: root.registerDropdown("rule:" + ruleRow.kind + ":" + index, ruleDropdown)
+                    Component.onDestruction: root.registerDropdown("rule:" + ruleRow.kind + ":" + index, null)
+
+                    Binding {
+                      target: ruleDropdown
+                      property: "value"
+                      value: root.ruleValue(ruleRow.kind, ruleDropdown.modelData)
+                    }
+                  }
+                }
+              }
+            }
+
+            // What the rules cover, one line each; a sleep nothing
+            // watches is in the warning colour.
+            Repeater {
+              model: [
+                { text: root.tr("omapowerplan.rules.once"), warn: false },
+                { text: root.sleepCoverText, warn: !root.sleepHibernates },
+                { text: root.lowRuleUsesSaver ? root.tr("omapowerplan.rules.saverEnds") : "", warn: false },
+                { text: root.upowerText, warn: false }
+              ]
+
+              Text {
+                required property var modelData
+                visible: modelData.text !== ""
+                width: rulesSection.width
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                text: modelData.text
+                color: modelData.warn ? Commons.Color.warning : root.bar.foreground
+                opacity: modelData.warn ? 1 : 0.6
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  component InfoPair: Row {
+    property string label: ""
+    property string value: ""
+    property color valueColor: root.bar.foreground
+
+    width: parent.width
+    spacing: Style.space(8)
+
+    InfoLabel { text: label }
+    Item { width: Math.max(0, parent.width - parent.children[0].implicitWidth - parent.children[2].implicitWidth - parent.spacing * 2); height: 1 }
+    InfoValue { text: value; color: valueColor }
+  }
+
+  component InfoLabel: Text {
+    textFormat: Text.PlainText
+    color: root.bar.foreground
+    opacity: 0.6
+    font.family: root.bar.fontFamily
+    font.pixelSize: Style.font.bodySmall
+  }
+
+  component InfoValue: Text {
+    textFormat: Text.PlainText
+    color: root.bar.foreground
+    font.family: root.bar.fontFamily
+    font.pixelSize: Style.font.bodySmall
+  }
+}

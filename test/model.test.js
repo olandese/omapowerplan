@@ -1,0 +1,234 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const test = require("node:test");
+
+const source = fs.readFileSync(new URL("../Model.js", `file://${__dirname}/`), "utf8")
+  .replace(/^\.pragma library\s*/m, "");
+const model = {};
+vm.createContext(model);
+vm.runInContext(source, model);
+
+test("parseConfig normalizes persisted values", () => {
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(model.parseConfig('{"screensaver":600,"display":120,"lock":900,"sleep":3600}'))),
+    { screensaver: 600, display: 120, lock: 900, sleep: 3600, hibernate: 0, lid: "system", ac: {}, battery: {}, lowBattery: { level: 20, action: "nothing" }, criticalBattery: { level: 5, action: "nothing" } }
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(model.parseConfig("broken"))),
+    { screensaver: 150, display: 0, lock: 300, sleep: 0, hibernate: 0, lid: "system", ac: {}, battery: {}, lowBattery: { level: 20, action: "nothing" }, criticalBattery: { level: 5, action: "nothing" } }
+  );
+});
+
+test("lid actions are normalized and labelled", () => {
+  assert.equal(model.normalizedLidAction("display"), "display");
+  assert.equal(model.normalizedLidAction("invalid"), "system");
+  assert.equal(model.lidActionLabel("nothing"), "Do nothing");
+  assert.equal(model.lidActionLabel("system"), "System default");
+  assert.equal(model.parseConfig('{"lid":"hibernate"}').lid, "hibernate");
+});
+
+test("formatDuration produces compact labels", () => {
+  assert.equal(model.formatDuration(0), "Off");
+  assert.equal(model.formatDuration(300), "5 min");
+  assert.equal(model.formatDuration(3600), "1 hour");
+  assert.equal(model.formatDuration(7200), "2 hours");
+});
+
+test("requestedSeconds rejects unusable values instead of coercing to Off", () => {
+  assert.equal(model.requestedSeconds(-5), -1);
+  assert.equal(model.requestedSeconds("nonsense"), -1);
+  assert.equal(model.requestedSeconds(Infinity), -1);
+  // 0 is only ever Off when the caller asks for it explicitly.
+  assert.equal(model.requestedSeconds(0), 0);
+  assert.equal(model.requestedSeconds(900), 900);
+});
+
+test("requestedSeconds rejects oversized values rather than clamping them", () => {
+  // Clamping would turn an absurd setLock into a seven-day timeout, the same
+  // silent weakening this guard exists to prevent. Reject, as the CLI does.
+  assert.equal(model.requestedSeconds(2000000000), -1);
+  assert.equal(model.requestedSeconds(model.maxTimeoutSeconds + 1), -1);
+  assert.equal(model.requestedSeconds(model.maxTimeoutSeconds), model.maxTimeoutSeconds);
+});
+
+test("normalizedSeconds clamps persisted values below the 32-bit overflow", () => {
+  // A config written before the bounds existed has no caller to reject to.
+  assert.equal(model.normalizedSeconds(2000000000, 0, true), model.maxTimeoutSeconds);
+  assert.ok(model.maxTimeoutSeconds * 1000 < 2147483647);
+});
+
+test("parseConfig bounds oversized persisted values", () => {
+  const parsed = model.parseConfig('{"screensaver":150,"lock":300,"sleep":2000000000}');
+  assert.equal(parsed.sleep, model.maxTimeoutSeconds);
+  assert.ok(parsed.sleep * 1000 < 2147483647);
+});
+
+test("statusSummary includes all stages", () => {
+  assert.equal(
+    model.statusSummary(300, 120, 600, 1800, 7200),
+    "Screen 5 min · Displays 2 min · Lock 10 min · Sleep 30 min · Hibernate +2 hours"
+  );
+});
+
+test("parseConfig normalizes the hibernate-after-sleep delay", () => {
+  assert.equal(model.parseConfig('{"hibernate":7200}').hibernate, 7200);
+  assert.equal(model.parseConfig('{"hibernate":-1}').hibernate, 0);
+});
+
+test("shouldCancelCycle only treats a real user return as a cancel", () => {
+  const running = {
+    cycleRunning: true, idle: false, sessionLocked: false,
+    screensaverWindows: 0, graceRunning: false
+  };
+  assert.equal(model.shouldCancelCycle(running), true);
+  assert.equal(model.shouldCancelCycle({ ...running, sessionLocked: true }), false);
+  assert.equal(model.shouldCancelCycle({ ...running, screensaverWindows: 1 }), false);
+  assert.equal(model.shouldCancelCycle({ ...running, graceRunning: true }), false);
+  assert.equal(model.shouldCancelCycle({ ...running, screensaverWindows: 0, graceRunning: true }), false);
+  assert.equal(model.shouldCancelCycle({ ...running, sessionLocked: true, screensaverWindows: 0 }), false);
+  assert.equal(model.shouldCancelCycle({ ...running, idle: true }), false);
+  assert.equal(model.shouldCancelCycle({ ...running, cycleRunning: false }), false);
+  assert.equal(model.shouldCancelCycle(undefined), false);
+});
+
+test("powerActionSupported reads logind's Can* answers", () => {
+  assert.equal(model.powerActionSupported("yes"), true);
+  // Supported, but a sleep lock was held when Sandman asked.
+  assert.equal(model.powerActionSupported("inhibited"), true);
+  assert.equal(model.powerActionSupported("na"), false);
+  assert.equal(model.powerActionSupported("no"), false);
+  assert.equal(model.powerActionSupported("challenge"), false);
+  assert.equal(model.powerActionSupported("unknown"), false);
+});
+
+test("parseConfig keeps usable per-source overrides only", () => {
+  const config = model.parseConfig(JSON.stringify({
+    sleep: 0,
+    battery: { sleep: 900, lock: "x", hibernate: 3600, lid: "nothing", display: -1 },
+    ac: [1, 2]
+  }));
+  assert.deepEqual({ ...config.battery }, { sleep: 900, lid: "nothing" });
+  assert.deepEqual({ ...config.ac }, {});
+});
+
+test("effectiveConfig puts a source's own values over the defaults", () => {
+  const config = model.parseConfig(JSON.stringify({ screensaver: 120, sleep: 0, battery: { sleep: 900, hibernate: 0 } }));
+  const battery = model.effectiveConfig(config, "battery");
+  assert.equal(battery.sleep, 900);
+  assert.equal(battery.screensaver, 120);
+  assert.equal(model.effectiveConfig(config, "ac").sleep, 0);
+  assert.equal(model.overrides(config, "battery", "sleep"), true);
+  assert.equal(model.overrides(config, "ac", "sleep"), false);
+});
+
+test("batteryRule falls back field by field", () => {
+  assert.deepEqual({ ...model.batteryRule({ level: 99, action: "saver" }, "low") }, { level: 20, action: "saver" });
+  assert.deepEqual({ ...model.batteryRule({ level: 2, action: "poweroff" }, "critical") }, { level: 5, action: "poweroff" });
+  assert.deepEqual({ ...model.batteryRule("x", "critical") }, { level: 5, action: "nothing" });
+});
+
+test("batteryStep fires the low action once per discharge", () => {
+  const low = { level: 20, action: "saver" };
+  const critical = { level: 5, action: "nothing" };
+  let step = model.batteryStep({ onBattery: true, percentage: 25, previous: 26, low, critical });
+  assert.equal(step.runLow, false);
+  step = model.batteryStep({ onBattery: true, percentage: 20, previous: 21, low, critical, lowFired: step.lowFired });
+  assert.equal(step.runLow, true);
+  step = model.batteryStep({ onBattery: true, percentage: 19, previous: 20, low, critical, lowFired: step.lowFired });
+  assert.equal(step.runLow, false);
+  step = model.batteryStep({ onBattery: false, percentage: 19, previous: 19, low, critical, lowFired: step.lowFired });
+  assert.equal(step.lowFired, false);
+});
+
+test("batteryStep acts on a critical battery only when the level is crossed", () => {
+  const low = { level: 20, action: "nothing" };
+  const critical = { level: 5, action: "hibernate" };
+  let step = model.batteryStep({ onBattery: true, percentage: 4, previous: -1, low, critical });
+  assert.equal(step.runCritical, false);
+  assert.equal(step.criticalFired, true);
+  step = model.batteryStep({ onBattery: true, percentage: 5, previous: 6, low, critical });
+  assert.equal(step.runCritical, true);
+});
+
+test("batteryStep does nothing without a battery reading", () => {
+  const step = model.batteryStep({ onBattery: true, percentage: -1, previous: -1, low: { level: 20, action: "saver" } });
+  assert.equal(step.runLow, false);
+});
+
+test("the low-battery hibernate choice survives parsing", () => {
+  assert.equal(model.parseConfig('{"hibernate":"low-battery"}').hibernate, "low-battery");
+  assert.equal(model.parseConfig('{"hibernate":"later"}').hibernate, 0);
+  assert.equal(model.requestedHibernate("low-battery"), "low-battery");
+  assert.equal(model.requestedHibernate("3600"), 3600);
+  assert.equal(model.requestedHibernate("soon"), -1);
+  assert.equal(model.timedHibernate("low-battery"), 0);
+  assert.equal(model.timedHibernate(7200), 7200);
+});
+
+test("hibernateAfterSleep follows the battery while plugged in", () => {
+  const plan = (json) => model.parseConfig(JSON.stringify(json));
+  // Off everywhere: plain suspend.
+  assert.equal(model.hibernateAfterSleep(plan({ hibernate: 0 }), "battery", true), false);
+  assert.equal(model.hibernateAfterSleep(plan({ hibernate: 0 }), "ac", true), false);
+  // A delay, Plugged in Off: still suspend-then-hibernate on AC, systemd waits for unplugging.
+  const delayed = plan({ hibernate: 7200, ac: { hibernate: 0 } });
+  assert.equal(model.hibernateAfterSleep(delayed, "ac", true), true);
+  assert.equal(model.hibernateAfterSleep(delayed, "battery", true), true);
+  // On battery Off: a plain suspend on battery.
+  const batteryOff = plan({ hibernate: 7200, battery: { hibernate: 0 } });
+  assert.equal(model.hibernateAfterSleep(batteryOff, "battery", true), false);
+  assert.equal(model.hibernateAfterSleep(batteryOff, "ac", true), true);
+  // Low battery: on either source.
+  const low = plan({ hibernate: "low-battery" });
+  assert.equal(model.hibernateAfterSleep(low, "ac", true), true);
+  assert.equal(model.hibernateAfterSleep(low, "battery", true), true);
+  // No battery: only a delay counts.
+  assert.equal(model.hibernateAfterSleep(low, "ac", false), false);
+  assert.equal(model.hibernateAfterSleep(plan({ hibernate: 3600 }), "ac", false), true);
+});
+
+test("lockBlankSeconds reads either lock screen", () => {
+  // Lock Screen Explorer reports its delay, and whether it keeps the displays on.
+  assert.equal(model.lockBlankSeconds('{"locked":false,"blankMs":60000,"keepDisplayOn":false,"displayBlankingSuppressed":false}'), 60);
+  assert.equal(model.lockBlankSeconds('{"locked":false,"blankMs":60000,"keepDisplayOn":true}'), null);
+  assert.equal(model.lockBlankSeconds('{"locked":false,"blankMs":60000,"displayBlankingSuppressed":true}'), null);
+  // Omarchy's own lock reports no delay: it is a fixed 5 s.
+  assert.equal(model.lockBlankSeconds('{"locked":false,"requested":false}'), 5);
+  // No answer, or not the lock's: nothing is assumed.
+  assert.equal(model.lockBlankSeconds(""), null);
+  assert.equal(model.lockBlankSeconds("not json"), null);
+  assert.equal(model.lockBlankSeconds('{"other":1}'), null);
+});
+
+test("Displays off past the lock screen's own blank follows the lock", () => {
+  const cap = model.displayOffCap(300, 60);
+  assert.equal(cap, 360);
+  assert.equal(model.displayFollowsLock(600, cap), true);
+  assert.equal(model.displayFollowsLock(360, cap), true);
+  assert.equal(model.displayFollowsLock(0, cap), true);
+  assert.equal(model.displayFollowsLock(300, cap), false);
+  assert.equal(model.displayFollowsLock(120, cap), false);
+  // No lock, or a lock screen that keeps the displays on: every time counts.
+  assert.equal(model.displayOffCap(0, 60), 0);
+  assert.equal(model.displayOffCap(300, null), 0);
+  assert.equal(model.displayFollowsLock(600, 0), false);
+  assert.equal(model.displayFollowsLock(0, 0), false);
+});
+
+test("parseTimeEntry reads the times people type", () => {
+  assert.equal(model.parseTimeEntry("45"), 2700);
+  assert.equal(model.parseTimeEntry(" 3 "), 180);
+  assert.equal(model.parseTimeEntry("1:30"), 5400);
+  assert.equal(model.parseTimeEntry("1h30"), 5400);
+  assert.equal(model.parseTimeEntry("1h 30m"), 5400);
+  assert.equal(model.parseTimeEntry("90m"), 5400);
+  assert.equal(model.parseTimeEntry("90 min"), 5400);
+  assert.equal(model.parseTimeEntry("2H"), 7200);
+  assert.equal(model.parseTimeEntry("1,5h"), 5400);
+  assert.equal(model.parseTimeEntry("30s"), 30);
+  assert.equal(model.parseTimeEntry("1 hour"), 3600);
+  // Unreadable, zero, or past a week.
+  for (const bad of ["", "abc", "0", "0:00", "1:75", "10 x", "5 5", "-5", "1h-2", "200h"])
+    assert.equal(model.parseTimeEntry(bad), -1, bad);
+});

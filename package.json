@@ -1,0 +1,10 @@
+{
+  "name": "omapowerplan",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Battery and power plans per power source for the Omarchy shell.",
+  "scripts": {
+    "test": "node --test test/ && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p 'test_*.py'"
+  },
+  "license": "MIT"
+}
