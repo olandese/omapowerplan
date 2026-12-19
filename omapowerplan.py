@@ -965,25 +965,28 @@ def configure_hibernate(value: int, on_ac: bool = True) -> None:
     """Set systemd's suspend-then-hibernate delay.
 
     systemd owns the RTC wake alarm needed while the computer is suspended, so
-    this drop-in is necessarily system-wide. The normal UI invokes a separately
-    installed, root-owned helper through pkexec. This development helper never
-    redirects its privileged write through the environment.
+    this drop-in is necessarily system-wide. The panel does this through pkexec
+    with Model.js's fixed sleepConfigScript, which runs only the system's own
+    tools; this development command does the same steps in the same order and
+    never redirects its privileged write through the environment. Sandman's
+    drop-in is removed only once the new setting is in place, so a failed
+    write leaves the old one in force.
     """
     path = systemd_sleep_config_path()
     if os.geteuid() != 0:
         raise ConfigError("administrator authorization is required to change the hibernate delay")
     try:
-        for name in LEGACY_SLEEP_CONFIG_NAMES:
-            (path.parent / name).unlink(missing_ok=True)
         if value == 0:
             path.unlink(missing_ok=True)
-            return
-        atomic_write_text(
-            path,
-            "[Sleep]\n"
-            f"HibernateDelaySec={value}s\n"
-            f"HibernateOnACPower={'yes' if on_ac else 'no'}\n",
-        )
+        else:
+            atomic_write_text(
+                path,
+                "[Sleep]\n"
+                f"HibernateDelaySec={value}s\n"
+                f"HibernateOnACPower={'yes' if on_ac else 'no'}\n",
+            )
+        for name in LEGACY_SLEEP_CONFIG_NAMES:
+            (path.parent / name).unlink(missing_ok=True)
     except OSError as error:
         raise ConfigError(f"Could not update {path}: {error}") from error
 

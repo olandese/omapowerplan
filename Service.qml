@@ -115,16 +115,6 @@ Item {
     var url = String(Qt.resolvedUrl("omapowerplan.py"))
     return decodeURIComponent(url.indexOf("file://") === 0 ? url.substring(7) : url)
   }
-  // The hibernate delay is written by a root-owned copy of the plugin's helper.
-  // applySleepConfig() installs that copy, behind the same password prompt,
-  // when it is missing or differs from the plugin's; otherwise pkexec runs the
-  // installed copy, never the user-writable one.
-  readonly property string hibernateHelperPath: "/usr/local/libexec/omapowerplan-configure-hibernate"
-  readonly property string bundledHibernateHelperPath: {
-    var url = String(Qt.resolvedUrl("omapowerplan-configure-hibernate"))
-    return decodeURIComponent(url.indexOf("file://") === 0 ? url.substring(7) : url)
-  }
-
   // ---------- Power profiles ----------
   // Omarchy keeps the profile per power source in these files and applies the
   // right one when the source changes; Omapowerplan only reads and writes them.
@@ -358,34 +348,18 @@ Item {
     sleepCheckProcess.running = true
   }
 
-  function hibernateHelperCurrent() {
-    var installed = ""
-    var bundled = ""
-    try { installed = installedHibernateHelper.text() } catch (error) { installed = "" }
-    try { bundled = bundledHibernateHelper.text() } catch (error) { bundled = "" }
-    return installed !== "" && installed === bundled
-  }
-
   // Write systemd's sleep settings for the plan (and remove Sandman's), asking
-  // for the administrator password.
+  // for the administrator password. Model.sleepConfigScript is the whole of
+  // what runs as root: the system's own tools, no file from this folder.
   function applySleepConfig() {
     var status = root.sleepConfigStatus
     if (!status || !status.known || hibernateConfigProcess.running) return false
     var desired = status.desired
     var delay = desired ? String(desired.delay) : "0"
-    var onAc = desired && desired.onAC === false ? "no" : "yes"
+    var onAc = !(desired && desired.onAC === false)
     root.lastError = ""
     root.applyingSleepConfig = true
-    installedHibernateHelper.reload()
-    if (root.hibernateHelperCurrent()) {
-      hibernateConfigProcess.command = ["pkexec", root.hibernateHelperPath,
-        "configure-hibernate", delay, "--on-ac", onAc]
-    } else {
-      // The paths and values only ever land in positional parameters.
-      hibernateConfigProcess.command = ["pkexec", "/usr/bin/sh", "-c",
-        'install -D -o root -g root -m 0755 "$1" "$2" && exec "$2" configure-hibernate "$3" --on-ac "$4"',
-        "omapowerplan", root.bundledHibernateHelperPath, root.hibernateHelperPath, delay, onAc]
-    }
+    hibernateConfigProcess.command = Model.sleepConfigCommand(delay, onAc)
     hibernateConfigProcess.running = true
     return true
   }
@@ -664,20 +638,6 @@ Item {
     }
   }
 
-  FileView {
-    id: installedHibernateHelper
-    path: root.hibernateHelperPath
-    blockLoading: true
-    printErrors: false
-  }
-
-  FileView {
-    id: bundledHibernateHelper
-    path: root.bundledHibernateHelperPath
-    blockLoading: true
-    printErrors: false
-  }
-
   Process {
     id: initializeProcess
     command: ["python3", root.helperPath, "init"]
@@ -701,7 +661,6 @@ Item {
     stderr: SplitParser { onRead: function(line) { console.info("omapowerplan: " + line) } }
     onExited: function(exitCode) {
       root.applyingSleepConfig = false
-      installedHibernateHelper.reload()
       // pkexec: 126 when the prompt was dismissed, 127 when it was refused.
       if (exitCode === 126 || exitCode === 127)
         root.lastError = "The hibernate setting is not applied yet: the password prompt was cancelled"
@@ -981,7 +940,6 @@ Item {
         hibernateSetupAvailable: root.hibernateSetupAvailable,
         hibernateAfterSleep: root.hibernateAfterSleep,
         sleepConfig: root.sleepConfigStatus,
-        hibernateHelperCurrent: root.hibernateHelperCurrent(),
         idle: idleMonitor.isIdle,
         sessionLocked: root.sessionLocked,
         stayAwake: root.stayAwake,

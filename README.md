@@ -71,7 +71,8 @@ Omapowerplan is built on other people's work:
 
 - **[Sandman](https://github.com/lgse/sandman)** by Pierre Berube is where the
   idle engine comes from: the timers, the lid handling, the sleep-inhibitor
-  check, the hibernate helper and the bridge for replacement bars. Omapowerplan adds
+  check, writing systemd's hibernate delay and the bridge for replacement bars.
+  Omapowerplan adds
   the per-source plan, the power profiles and the low-battery rules.
 - **[Omarchy](https://github.com/omacom/omarchy)** by David Heinemeier Hansson
   supplies the battery half of the panel and its translations: the panel is
@@ -186,10 +187,12 @@ follow it or turn it off:
   only once the charger is removed (`HibernateOnACPower=no`). A laptop unplugged
   while asleep then still hibernates instead of running flat.
 
-The first time a delay is written, the same password prompt also installs
-Omapowerplan's small root helper at
-`/usr/local/libexec/omapowerplan-configure-hibernate`. Later changes run that
-root-owned copy, and an update of the plugin's helper reinstalls it.
+Writing the delay is the one step that asks for the administrator password.
+The prompt runs a short fixed script with the system's own tools (`sh`,
+`mktemp`, `printf`, `mv`, `rm`), shown in full in the password dialog's
+details; nothing from the plugin's folder runs as root. It writes the new file
+first and removes Sandman's only after that, so a failed write leaves the old
+setting in force.
 
 **When the system's settings differ from the plan, the panel says so:**
 
@@ -239,9 +242,9 @@ The screensaver and lock values stay in `shell.json`. **Off** is stored there
 as a seven-day timeout, so turn them back on first if you set them Off.
 
 If you set a hibernate delay, set Hibernate to Off or Low battery first. That
-removes `/etc/systemd/sleep.conf.d/90-omapowerplan.conf`. The helper at
-`/usr/local/libexec/omapowerplan-configure-hibernate` can then be deleted with
-`sudo rm`.
+removes `/etc/systemd/sleep.conf.d/90-omapowerplan.conf`. Omapowerplan 0.1.0
+also installed a helper at `/usr/local/libexec/omapowerplan-configure-hibernate`;
+any later **Apply…** removes it, or delete it with `sudo rm`.
 
 ## Development
 

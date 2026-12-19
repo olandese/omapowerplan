@@ -9,9 +9,9 @@ Thank you to both.
 
 Omapowerplan's idle engine started from Sandman: the screensaver, displays-off,
 lock, sleep and hibernate timers, the lid handling, the sleep-inhibitor
-check, the hibernate helper and the bridge for replacement bars
-(`Service.qml`, `LidService.qml`, `Model.js`, `bridge/`, `omapowerplan.py`,
-`omapowerplan-configure-hibernate` and the tests under `test/`). Omapowerplan added
+check, writing systemd's hibernate delay and the bridge for replacement bars
+(`Service.qml`, `LidService.qml`, `Model.js`, `bridge/`, `omapowerplan.py` and
+the tests under `test/`). Omapowerplan added
 the per-power-source plan, the power profiles and the low-battery rules.
 
 ```

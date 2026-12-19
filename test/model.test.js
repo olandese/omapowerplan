@@ -232,3 +232,97 @@ test("parseTimeEntry reads the times people type", () => {
   for (const bad of ["", "abc", "0", "0:00", "1:75", "10 x", "5 5", "-5", "1h-2", "200h"])
     assert.equal(model.parseTimeEntry(bad), -1, bad);
 });
+
+// The root step: pkexec runs Model.sleepConfigScript with the system's sh.
+// Here it runs as the user against a scratch directory standing in for
+// /etc/systemd/sleep.conf.d and the 0.1.0 helper's path.
+const childProcess = require("node:child_process");
+const os = require("node:os");
+const path = require("node:path");
+
+function sleepScratch() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "omapowerplan-sleep-"));
+  const dir = path.join(root, "sleep.conf.d");
+  const helper = path.join(root, "omapowerplan-configure-hibernate");
+  const script = model.sleepConfigScript
+    .split(model.sleepConfigDir).join(dir)
+    .split(model.legacyHibernateHelper).join(helper);
+  const run = (...args) => childProcess.spawnSync("/usr/bin/sh", ["-c", script, "omapowerplan", ...args], { encoding: "utf8" });
+  const conf = path.join(dir, model.sleepConfigName);
+  const legacy = path.join(dir, "90-sandman.conf");
+  return { root, dir, helper, conf, legacy, run };
+}
+
+test("the root step is pkexec running the fixed script with the system's sh", () => {
+  const command = [...model.sleepConfigCommand(7200, false)];
+  assert.deepEqual(command.slice(0, 3), ["pkexec", "/usr/bin/sh", "-c"]);
+  assert.equal(command[3], model.sleepConfigScript);
+  assert.deepEqual(command.slice(4), ["omapowerplan", "7200", "no"]);
+  assert.deepEqual([...model.sleepConfigCommand(0, true)].slice(4), ["omapowerplan", "0", "yes"]);
+  // Nothing in it points into the plugin's folder.
+  assert.ok(!/omapowerplan\.py|Qt\.resolvedUrl|\.config/.test(model.sleepConfigScript));
+  assert.ok(model.sleepConfigScript.includes("dir=/etc/systemd/sleep.conf.d"));
+});
+
+test("the root step writes the drop-in, then removes Sandman's and the old helper", (t) => {
+  const s = sleepScratch();
+  t.after(() => fs.rmSync(s.root, { recursive: true, force: true }));
+  fs.mkdirSync(s.dir);
+  fs.writeFileSync(s.legacy, "[Sleep]\nHibernateDelaySec=60s\n");
+  fs.writeFileSync(s.helper, "#!/bin/sh\n");
+  const result = s.run("7200", "no");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.readFileSync(s.conf, "utf8"), "[Sleep]\nHibernateDelaySec=7200s\nHibernateOnACPower=no\n");
+  assert.equal(fs.statSync(s.conf).mode & 0o777, 0o644);
+  assert.ok(!fs.existsSync(s.legacy));
+  assert.ok(!fs.existsSync(s.helper));
+  assert.deepEqual(fs.readdirSync(s.dir), [model.sleepConfigName]);
+});
+
+test("the root step creates the directory and replaces an older drop-in", (t) => {
+  const s = sleepScratch();
+  t.after(() => fs.rmSync(s.root, { recursive: true, force: true }));
+  assert.equal(s.run("3600", "yes").status, 0);
+  assert.equal(s.run("1800", "yes").status, 0);
+  assert.equal(fs.readFileSync(s.conf, "utf8"), "[Sleep]\nHibernateDelaySec=1800s\nHibernateOnACPower=yes\n");
+});
+
+test("a delay of 0 removes the drop-in and Sandman's", (t) => {
+  const s = sleepScratch();
+  t.after(() => fs.rmSync(s.root, { recursive: true, force: true }));
+  fs.mkdirSync(s.dir);
+  fs.writeFileSync(s.conf, "[Sleep]\nHibernateDelaySec=60s\n");
+  fs.writeFileSync(s.legacy, "[Sleep]\nHibernateDelaySec=60s\n");
+  assert.equal(s.run("0", "yes").status, 0);
+  assert.deepEqual(fs.readdirSync(s.dir), []);
+});
+
+test("a failed write leaves Sandman's setting in force and no temporary file", (t) => {
+  const s = sleepScratch();
+  t.after(() => fs.rmSync(s.root, { recursive: true, force: true }));
+  fs.mkdirSync(s.dir);
+  fs.writeFileSync(s.legacy, "[Sleep]\nHibernateDelaySec=60s\n");
+  // A directory where the drop-in goes: the final rename fails.
+  fs.mkdirSync(s.conf);
+  fs.writeFileSync(path.join(s.conf, "keep"), "");
+  const result = s.run("7200", "yes");
+  assert.notEqual(result.status, 0);
+  assert.ok(fs.existsSync(s.legacy));
+  assert.deepEqual(fs.readdirSync(s.dir).sort(), ["90-omapowerplan.conf", "90-sandman.conf"]);
+});
+
+test("the root step refuses values it was not built for, and changes nothing", (t) => {
+  const s = sleepScratch();
+  t.after(() => fs.rmSync(s.root, { recursive: true, force: true }));
+  fs.mkdirSync(s.dir);
+  fs.writeFileSync(s.legacy, "x");
+  const bad = [["later", "yes"], ["-1", "yes"], ["", "yes"], ["0123", "yes"], ["7200s", "yes"],
+    [String(model.maxTimeoutSeconds + 1), "yes"], ["99999999", "yes"], ["7200", "maybe"],
+    ["7200", ""], ["1;touch x", "yes"], ["7200", "yes;touch x"]];
+  for (const [delay, onac] of bad) {
+    const result = s.run(delay, onac);
+    assert.equal(result.status, 2, `${delay} ${onac}: ${result.stderr}`);
+  }
+  assert.deepEqual(fs.readdirSync(s.dir), ["90-sandman.conf"]);
+  assert.equal(s.run(String(model.maxTimeoutSeconds), "yes").status, 0);
+});

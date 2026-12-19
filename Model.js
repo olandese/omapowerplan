@@ -324,3 +324,48 @@ function parseTimeEntry(text) {
   if (!(seconds > 0) || seconds > maxTimeoutSeconds) return -1
   return seconds
 }
+
+// ---------- The one root step: systemd's hibernate delay ----------
+// systemd owns the wake alarm that ends suspend-then-hibernate, so the delay
+// is a system-wide drop-in. pkexec runs this fixed script with the system's
+// own sh and coreutils, so what the password prompt authorizes is exactly
+// what runs as root: nothing from the plugin's folder is copied or executed.
+// The delay and the AC choice arrive as $1 and $2 and are checked here.
+// The new drop-in is written and renamed into place first; Sandman's is
+// removed only after that, so a failed write leaves the old setting in force.
+// Omapowerplan 0.1.0 installed a root helper; the last line removes it.
+var sleepConfigDir = "/etc/systemd/sleep.conf.d"
+var sleepConfigName = "90-omapowerplan.conf"
+var legacySleepConfigNames = ["90-sandman.conf"]
+var legacyHibernateHelper = "/usr/local/libexec/omapowerplan-configure-hibernate"
+
+var sleepConfigScript = [
+  'set -eu',
+  'delay=$1',
+  'onac=$2',
+  'case $delay in ""|*[!0-9]*|0?*|???????*) echo "omapowerplan: bad delay: $delay" >&2; exit 2 ;; esac',
+  'case $onac in yes|no) ;; *) echo "omapowerplan: bad on-AC value: $onac" >&2; exit 2 ;; esac',
+  'if [ "$delay" -gt ' + maxTimeoutSeconds + ' ]; then echo "omapowerplan: delay too long: $delay" >&2; exit 2; fi',
+  'dir=' + sleepConfigDir,
+  'conf=$dir/' + sleepConfigName,
+  'if [ "$delay" -eq 0 ]; then',
+  '  rm -f -- "$conf"',
+  'else',
+  '  mkdir -p -- "$dir"',
+  '  tmp=$(mktemp -- "$dir/.' + sleepConfigName + '.XXXXXX")',
+  '  trap \'rm -f -- "$tmp"\' EXIT',
+  '  printf \'[Sleep]\\nHibernateDelaySec=%ss\\nHibernateOnACPower=%s\\n\' "$delay" "$onac" > "$tmp"',
+  '  chmod 0644 -- "$tmp"',
+  '  sync -- "$tmp"',
+  '  mv -fT -- "$tmp" "$conf"',
+  '  trap - EXIT',
+  'fi',
+  'for legacy in ' + legacySleepConfigNames.join(" ") + '; do rm -f -- "$dir/$legacy"; done',
+  'rm -f -- ' + legacyHibernateHelper
+].join("\n")
+
+// The pkexec command line: the script, then $0 for messages, then $1 and $2.
+function sleepConfigCommand(delaySeconds, onAC) {
+  return ["pkexec", "/usr/bin/sh", "-c", sleepConfigScript, "omapowerplan",
+    String(delaySeconds), onAC ? "yes" : "no"]
+}
