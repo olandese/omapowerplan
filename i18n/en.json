@@ -37,7 +37,6 @@
   "power.holdingAt": "Holding at %1",
   "power.lastSleep": "Last sleep",
   "power.onBattery": "On battery",
-  "power.powerProfile": "POWER PROFILE",
   "power.profileBalanced": "Balanced",
   "power.profilePerformance": "Performance",
   "power.profilePowerSaver": "Power-saver",
@@ -62,7 +61,6 @@
   "omapowerplan.row.lid": "Lid closed",
   "omapowerplan.likeOnBattery": "Like on battery (%1)",
   "omapowerplan.display.withLock": "With the lock (%1)",
-  "omapowerplan.summary.displayWithLock": "Displays off with the lock (%1)",
   "omapowerplan.custom": "Custom…",
   "omapowerplan.customHint": "Minutes, or 1:30",
   "omapowerplan.customKeys": "Press Enter to set the time, or Esc to keep the old one.",
@@ -76,7 +74,6 @@
     "one": "%1 hour",
     "other": "%1 hours"
   },
-  "omapowerplan.inEffect": "Now (%1):",
   "omapowerplan.lid.system": "Omarchy's default",
   "omapowerplan.lid.omarchy.sleep": "Omarchy: sleep",
   "omapowerplan.lid.omarchy.hibernate": "Omarchy: hibernate",
@@ -119,7 +116,6 @@
   "omapowerplan.rules.upower.unknown": "Omarchy also warns at 10%, and UPower acts on its own %1.",
   "omapowerplan.rules.upower.none": "Omarchy also warns at 10%.",
   "omapowerplan.hibernate.lowBattery": "Low battery",
-  "omapowerplan.summary.hibernateLow": "Hibernate on low battery",
   "omapowerplan.hibernate.not-set-up": "Not set up on this computer",
   "omapowerplan.hibernate.secure-boot": "Unavailable while Secure Boot is on",
   "omapowerplan.hibernate.unsupported": "Not supported on this computer",
@@ -144,5 +140,15 @@
   "omapowerplan.limit.mode.on": "A charging mode run by the laptop's firmware. It decides how the battery charges; there is no fixed percentage.",
   "omapowerplan.limit.mode.off": "Off: the laptop charges normally.",
   "omapowerplan.limit.mode.once": "Charging normally until full, then back to the battery-saving mode.",
-  "omapowerplan.limit.mode.topUp": "Charge normally until full"
+  "omapowerplan.limit.mode.topUp": "Charge normally until full",
+  "omapowerplan.history.summary": "Screen on %1 · used %2 in 24h",
+  "omapowerplan.history.pin": "Pin",
+  "omapowerplan.history.pinned": "Pinned",
+  "omapowerplan.history.pinHint": "Keep the history open above the other sections",
+  "omapowerplan.history.unpinHint": "Put the history back with the other sections",
+  "omapowerplan.plan.now.ac": "Now plugged in: %1",
+  "omapowerplan.plan.now.battery": "Now on battery: %1",
+  "omapowerplan.plan.now.default": "Now: %1",
+  "omapowerplan.rules.summaryItem": "%1: %2",
+  "omapowerplan.rules.unwatchedSleep": "Nothing watches the battery while asleep"
 }

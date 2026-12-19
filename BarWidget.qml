@@ -49,6 +49,48 @@ Panel {
   property string editCell: ""
   property var dropdowns: ({})
 
+  // The panel folds its sections, one open at a time: "history", "plan",
+  // "low" or "" (all folded). Kept while the shell runs. Without a battery
+  // there is only the plan, which stays open.
+  property string openSection: ""
+  // The battery history can be pinned: then it stays open above the folded
+  // sections. Saved with the bar entry, like the percentage.
+  readonly property bool historyPinned: setting("historyPinned", false) === true
+  readonly property bool historyOpen: historyPinned || openSection === "history"
+  readonly property bool planOpen: !batteryPresent || openSection === "plan"
+  readonly property bool lowOpen: openSection === "low"
+
+  function saveSettings(changes) {
+    root.settings = Object.assign({}, root.settings, changes)
+    if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function")
+      root.bar.shell.updateEntryInline(root.moduleName, root.settings)
+  }
+
+  function toggleSection(name) {
+    root.openSection = root.openSection === name ? "" : name
+    // Rows that folded away hand the cursor to their section's header.
+    if (!root.planOpen) {
+      if (root.editCell !== "") endEntry()
+      if (root.focusRow.indexOf("plan:") === 0 || root.focusRow === "sleepConfig") {
+        root.focusRow = "section:plan"
+        root.focusCol = 0
+      }
+    }
+    if (!root.lowOpen && root.focusRow.indexOf("rule:") === 0) {
+      root.focusRow = "section:low"
+      root.focusCol = 0
+    }
+  }
+
+  function setHistoryPinned(pinned) {
+    saveSettings({ historyPinned: pinned })
+    // Unpinned, the history goes back to its row open, so it is seen where it went.
+    if (!pinned) root.openSection = "history"
+    else if (root.openSection === "history") root.openSection = ""
+    root.focusRow = "history"
+    root.focusCol = 0
+  }
+
   readonly property bool showPercentage: setting("showPercentage", false) === true
   readonly property real openPanelIndicatorWidth: showPercentage && !button.vertical ? button.paintedContentWidth : 0
   readonly property bool batteryPresent: {
@@ -457,40 +499,52 @@ Panel {
     else service.setBatteryRule(kind, -1, value)
   }
 
-  readonly property string effectiveSummary: {
+  // ---------- Folded sections: the line each shows under its title ----------
+  readonly property string historySummary: tr("omapowerplan.history.summary")
+    .arg(usageDuration(usage.screen))
+    .arg(Commons.I18n.formatNumber(Math.round(usage.used)) + "%")
+  // What applies right now, on the current power source.
+  readonly property string planSummary: {
     if (!service) return ""
     var e = service.effective
     var parts = [
       PowerModel.profileLabel(service.activeProfile, root.tr),
-      rowLabel("screensaver") + " " + durationLabel(e.screensaver),
-      Model.displayFollowsLock(e.display, Model.displayOffCap(e.lock, lockBlankSeconds))
-        ? tr("omapowerplan.summary.displayWithLock").arg(lockCapLabel(e.lock))
-        : rowLabel("display") + " " + durationLabel(e.display),
       rowLabel("lock") + " " + durationLabel(e.lock),
       rowLabel("sleep") + " " + durationLabel(e.sleep)
     ]
-    if (hibernateUsable)
-      parts.push(e.hibernate === Model.hibernateLowBattery
-        ? tr("omapowerplan.summary.hibernateLow") : rowLabel("hibernate") + " " + durationLabel(e.hibernate))
-    if (planRows.indexOf("lid") >= 0) parts.push(rowLabel("lid") + " " + lidLabel(e.lid, batteryPresent ? powerSource : "default"))
-    return parts.join(" · ")
+    return tr("omapowerplan.plan.now." + (batteryPresent ? powerSource : "default")).arg(parts.join(" · "))
   }
+  // A problem stays in sight on a folded section's header.
+  readonly property string planError: service ? (service.lastError || service.profileError) : ""
+  readonly property string planWarning: planError !== "" ? planError : sleepConfigNote
+  readonly property string lowSummary: ruleKinds.map(function(kind) {
+    return tr("omapowerplan.rules.summaryItem")
+      .arg(Commons.I18n.formatNumber(Number(ruleValue(kind, "level"))) + "%")
+      .arg(batteryActionLabel(ruleValue(kind, "action")))
+  }).join(" · ")
+  readonly property string lowWarning: sleepHibernates ? "" : tr("omapowerplan.rules.unwatchedSleep")
 
   // ---------- Keyboard cursor ----------
   function navRows() {
     var rows = []
     if (profileChoices.length > 0) rows.push({ id: "profile", count: profileChoices.length })
+    // Folded: its header, then the pin. Pinned: the button that unpins it.
+    if (batteryPresent) rows.push({ id: "history", count: historyPinned ? 1 : 2 })
     if (limitSwitchShown) rows.push({ id: "limit", count: 1 })
     if (batteryPresent && showTopUpButton) rows.push({ id: "topup", count: 1 })
-    for (var i = 0; i < planRows.length; i++) {
-      if (planRows[i] === "hibernate" && hibernateNote !== "") {
-        if (hibernateCanSetUp) rows.push({ id: "plan:hibernate", count: 1 })
-        continue
+    if (batteryPresent) rows.push({ id: "section:plan", count: 1 })
+    if (planOpen) {
+      for (var i = 0; i < planRows.length; i++) {
+        if (planRows[i] === "hibernate" && hibernateNote !== "") {
+          if (hibernateCanSetUp) rows.push({ id: "plan:hibernate", count: 1 })
+          continue
+        }
+        rows.push({ id: "plan:" + planRows[i], count: columns.length })
       }
-      rows.push({ id: "plan:" + planRows[i], count: columns.length })
+      if (sleepConfigNote !== "" && sleepConfigFixable) rows.push({ id: "sleepConfig", count: 1 })
     }
-    if (sleepConfigNote !== "" && sleepConfigFixable) rows.push({ id: "sleepConfig", count: 1 })
-    for (var k = 0; k < ruleKinds.length; k++) rows.push({ id: "rule:" + ruleKinds[k], count: 2 })
+    if (batteryPresent) rows.push({ id: "section:low", count: 1 })
+    if (lowOpen) for (var k = 0; k < ruleKinds.length; k++) rows.push({ id: "rule:" + ruleKinds[k], count: 2 })
     return rows
   }
 
@@ -514,6 +568,14 @@ Panel {
     if (focusRow === "profile") { setActiveProfile(profileChoices[focusCol]); return }
     if (focusRow === "limit") { toggleChargeLimit(); return }
     if (focusRow === "topup") { toggleTopUpOnce(); return }
+    if (focusRow === "history") {
+      if (historyPinned) setHistoryPinned(false)
+      else if (focusCol === 1) setHistoryPinned(true)
+      else toggleSection("history")
+      return
+    }
+    if (focusRow === "section:plan") { toggleSection("plan"); return }
+    if (focusRow === "section:low") { toggleSection("low"); return }
     if (focusRow === "plan:hibernate" && hibernateCanSetUp) { service.setUpHibernation(); return }
     if (focusRow === "sleepConfig") { service.applySleepConfig(); return }
     var dropdown = root.dropdowns[focusRow + ":" + focusCol]
@@ -690,9 +752,7 @@ Panel {
   function toggleTopUpOnce() { setChargeLimit(toppingUpOnce ? "on" : "once") }
 
   function togglePercentage() {
-    root.settings = Object.assign({}, root.settings, { showPercentage: !root.showPercentage })
-    if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function")
-      root.bar.shell.updateEntryInline(root.moduleName, root.settings)
+    saveSettings({ showPercentage: !root.showPercentage })
   }
 
   onOpenedChanged: {
@@ -775,6 +835,26 @@ Panel {
   }
 
   Timer { interval: 5000; running: root.opened && root.batteryPresent; repeat: true; onTriggered: root.refresh() }
+
+  // Another power profile changes the draw at once, but the battery reports
+  // it only every few seconds (about every 8 on a ThinkPad P14s). Read it
+  // every second for a while, so time left and the rate follow as soon as
+  // the battery has the new value, not up to 5 s later.
+  property int quickReads: 0
+  Connections {
+    target: root.service
+    ignoreUnknownSignals: true
+    function onActiveProfileChanged() { root.quickReads = 20 }
+  }
+  Timer {
+    interval: 1000
+    running: root.opened && root.batteryPresent && root.quickReads > 0
+    repeat: true
+    onTriggered: {
+      root.quickReads--
+      root.refreshBatteryInfo()
+    }
+  }
 
   // Rotate the status phrase while the panel is open and current flows. The
   // text swap is wrapped in a fade so the changeover reads as one motion.
@@ -1067,21 +1147,11 @@ Panel {
           }
 
           // ---------- Power profile (Omarchy's picker, from its power panel) ----------
-          PanelSeparator {
-            visible: root.profileChoices.length > 0
-            foreground: root.bar.foreground
-          }
-
+          // No heading: the three buttons say what they are.
           Column {
             visible: root.profileChoices.length > 0
             width: parent.width
             spacing: Style.space(10)
-
-            PanelSectionHeader {
-              text: root.tr("power.powerProfile")
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
-            }
 
             Row {
               id: profileRow
@@ -1149,10 +1219,111 @@ Panel {
               ? Math.max(0, Math.min(23, Math.floor(chartMouse.mouseX / usageChart.slot))) : -1
             readonly property var hovered: hoveredIndex >= 0 ? root.usage.columns[hoveredIndex] : null
 
-            PanelSectionHeader {
-              text: root.tr("power.batteryHistory")
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
+            // Pinned: the title, and the button that puts it back with the others.
+            Item {
+              visible: root.historyPinned
+              width: parent.width
+              implicitHeight: Math.max(pinnedTitle.implicitHeight, unpinButton.implicitHeight)
+
+              PanelSectionHeader {
+                id: pinnedTitle
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.tr("power.batteryHistory")
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+              }
+
+              Button {
+                id: unpinButton
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                iconText: "\u{F0403}"
+                iconSize: Style.font.bodySmall
+                text: root.tr("omapowerplan.history.pinned")
+                tooltipText: root.tr("omapowerplan.history.unpinHint")
+                fontSize: Style.font.bodySmall
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                bordered: true
+                active: true
+                hasCursor: root.hasCursor("history", 0)
+                onHovered: function(h) {
+                  if (!h) return
+                  root.cursorActive = true
+                  root.focusRow = "history"
+                  root.focusCol = 0
+                }
+                onClicked: root.setHistoryPinned(false)
+              }
+            }
+
+            // Folded: a header that opens it (a small chart while closed), and the pin.
+            Item {
+              visible: !root.historyPinned
+              width: parent.width
+              implicitHeight: Math.max(historyFold.implicitHeight, pinButton.implicitHeight)
+
+              FoldHeader {
+                id: historyFold
+                anchors.left: parent.left
+                anchors.right: pinButton.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                title: root.tr("power.batteryHistory")
+                summary: root.historySummary
+                open: root.openSection === "history"
+                hasCursor: root.hasCursor("history", 0)
+                onToggled: root.toggleSection("history")
+                onHovered: {
+                  root.cursorActive = true
+                  root.focusRow = "history"
+                  root.focusCol = 0
+                }
+
+                Row {
+                  visible: !historyFold.open
+                  height: Style.space(16)
+                  spacing: 1
+                  anchors.verticalCenter: parent.verticalCenter
+
+                  Repeater {
+                    model: root.usage.columns
+
+                    Rectangle {
+                      required property var modelData
+                      width: Style.space(3)
+                      height: modelData.level >= 0 ? Math.max(1, Math.round(Style.space(16) * modelData.level / 100)) : 1
+                      y: parent.height - height
+                      radius: 1
+                      color: root.bar.foreground
+                      opacity: modelData.level < 0 ? 0.15 : (modelData.measured ? 0.9 : 0.3)
+                    }
+                  }
+                }
+              }
+
+              Button {
+                id: pinButton
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                iconText: "\u{F0931}"
+                iconSize: Style.font.bodySmall
+                text: root.tr("omapowerplan.history.pin")
+                tooltipText: root.tr("omapowerplan.history.pinHint")
+                fontSize: Style.font.bodySmall
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                bordered: true
+                hasCursor: root.hasCursor("history", 1)
+                onHovered: function(h) {
+                  if (!h) return
+                  root.cursorActive = true
+                  root.focusRow = "history"
+                  root.focusCol = 1
+                }
+                onClicked: root.setHistoryPinned(true)
+              }
             }
 
             // One column per hour, oldest first in every language: the level as
@@ -1160,6 +1331,7 @@ Panel {
             // a strip for the part of the hour on external power.
             Item {
               id: usageChart
+              visible: root.historyOpen
               width: parent.width
               implicitHeight: levelHeight + Style.space(3) + stripHeight
 
@@ -1239,7 +1411,9 @@ Panel {
               }
             }
 
+            // Folded or open in its row, its header already says these.
             Row {
+              visible: root.historyPinned
               width: parent.width
               spacing: Style.space(20)
 
@@ -1268,13 +1442,33 @@ Panel {
             width: parent.width
             spacing: Style.space(10)
 
-            PanelSectionHeader {
-              text: root.tr("power.batterySaver")
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
+            // With nothing to switch, its one sentence sits beside the title when it fits.
+            Item {
+              width: parent.width
+              implicitHeight: Math.max(saverTitle.implicitHeight, saverInline.visible ? saverInline.implicitHeight : 0)
+
+              PanelSectionHeader {
+                id: saverTitle
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.tr("power.batterySaver")
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+              }
+
+              InfoLabel {
+                id: saverInline
+                visible: !root.limitSwitchShown && root.limitDescription === "" && root.firmwareLimitText !== ""
+                  && saverTitle.implicitWidth + Style.space(16) + implicitWidth <= parent.width
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.firmwareLimitText
+              }
             }
 
             Column {
+              visible: root.limitSwitchShown || root.showTopUpButton || root.limitDescription !== ""
+                || (root.firmwareLimitText !== "" && !saverInline.visible)
               width: parent.width
               spacing: Style.spacing.labelGap
 
@@ -1383,7 +1577,7 @@ Panel {
               }
 
               InfoLabel {
-                visible: root.firmwareLimitText !== ""
+                visible: root.firmwareLimitText !== "" && !saverInline.visible
                 width: parent.width
                 wrapMode: Text.WordWrap
                 text: root.firmwareLimitText
@@ -1429,14 +1623,25 @@ Panel {
             InfoLabel { id: labelProbe; visible: false }
             FontMetrics { id: labelMetrics; font: labelProbe.font }
 
-            PanelSectionHeader {
-              text: root.tr("omapowerplan.powerPlan")
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
+            FoldHeader {
+              width: parent.width
+              title: root.tr("omapowerplan.powerPlan")
+              summary: root.planSummary
+              warning: root.planOpen ? "" : root.planWarning
+              warningColor: root.planError !== "" ? Commons.Color.urgent : Commons.Color.warning
+              foldable: root.batteryPresent
+              open: root.planOpen
+              hasCursor: root.hasCursor("section:plan", 0)
+              onToggled: root.toggleSection("plan")
+              onHovered: {
+                root.cursorActive = true
+                root.focusRow = "section:plan"
+                root.focusCol = 0
+              }
             }
 
             Row {
-              visible: root.columns.length > 1
+              visible: root.planOpen && root.columns.length > 1
               spacing: planSection.gap
 
               Item { width: planSection.labelWidth; height: 1 }
@@ -1484,6 +1689,7 @@ Panel {
                 required property string modelData
                 readonly property string rowKey: modelData
                 readonly property string note: rowKey === "hibernate" ? root.hibernateNote : ""
+                visible: root.planOpen
                 spacing: planSection.gap
 
                 InfoLabel {
@@ -1645,7 +1851,7 @@ Panel {
 
             // systemd's sleep settings do not match the plan yet.
             Item {
-              visible: root.sleepConfigNote !== ""
+              visible: root.planOpen && root.sleepConfigNote !== ""
               width: parent.width
               implicitHeight: Math.max(sleepConfigText.implicitHeight, applyButton.visible ? applyButton.implicitHeight : 0)
 
@@ -1687,7 +1893,7 @@ Panel {
 
             // While a time is being typed into a cell.
             InfoLabel {
-              visible: root.dockedLidText !== "" && root.editCell === ""
+              visible: root.planOpen && root.dockedLidText !== "" && root.editCell === ""
               width: parent.width
               wrapMode: Text.WordWrap
               text: root.dockedLidText
@@ -1701,34 +1907,13 @@ Panel {
               text: root.tr("omapowerplan.customKeys")
             }
 
-            // What applies right now.
-            Rectangle {
-              width: parent.width
-              implicitHeight: effectiveText.implicitHeight + Style.space(16)
-              radius: Style.cornerRadius
-              color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.06)
-
-              Text {
-                id: effectiveText
-                anchors.fill: parent
-                anchors.margins: Style.space(8)
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-                text: root.tr("omapowerplan.inEffect").arg(root.columnLabel(root.batteryPresent ? root.powerSource : "default"))
-                  + " " + root.effectiveSummary
-                color: root.bar.foreground
-                opacity: 0.75
-                font.family: root.bar.fontFamily
-                font.pixelSize: Style.font.caption
-              }
-            }
-
+            // Folded, the header shows it instead.
             Text {
-              visible: text !== ""
+              visible: root.planOpen && text !== ""
               width: parent.width
               wrapMode: Text.Wrap
               textFormat: Text.PlainText
-              text: root.service ? (root.service.lastError || root.service.profileError) : ""
+              text: root.planError
               color: Commons.Color.urgent
               font.family: root.bar.fontFamily
               font.pixelSize: Style.font.caption
@@ -1752,10 +1937,19 @@ Panel {
             readonly property real levelWidth: planSection.cellWidth
             readonly property real actionWidth: width - labelWidth - levelWidth - gap * 2
 
-            PanelSectionHeader {
-              text: root.tr("omapowerplan.lowBattery")
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
+            FoldHeader {
+              width: parent.width
+              title: root.tr("omapowerplan.lowBattery")
+              summary: root.lowSummary
+              warning: root.lowOpen ? "" : root.lowWarning
+              open: root.lowOpen
+              hasCursor: root.hasCursor("section:low", 0)
+              onToggled: root.toggleSection("low")
+              onHovered: {
+                root.cursorActive = true
+                root.focusRow = "section:low"
+                root.focusCol = 0
+              }
             }
 
             Repeater {
@@ -1765,6 +1959,7 @@ Panel {
                 id: ruleRow
                 required property string modelData
                 readonly property string kind: modelData
+                visible: root.lowOpen
                 spacing: rulesSection.gap
 
                 InfoLabel {
@@ -1824,7 +2019,7 @@ Panel {
 
               Text {
                 required property var modelData
-                visible: modelData.text !== ""
+                visible: root.lowOpen && modelData.text !== ""
                 width: rulesSection.width
                 wrapMode: Text.Wrap
                 textFormat: Text.PlainText
@@ -1852,6 +2047,102 @@ Panel {
     InfoLabel { text: label }
     Item { width: Math.max(0, parent.width - parent.children[0].implicitWidth - parent.children[2].implicitWidth - parent.spacing * 2); height: 1 }
     InfoValue { text: value; color: valueColor }
+  }
+
+  // A section's header that folds it: the title, one line on what it holds,
+  // a problem kept in sight, and the chevron. Items given to it (a small
+  // chart) sit before the chevron. Not foldable: the title alone.
+  component FoldHeader: Item {
+    id: fold
+    property string title: ""
+    property string summary: ""
+    property string warning: ""
+    property color warningColor: Commons.Color.warning
+    property bool open: false
+    property bool foldable: true
+    property bool hasCursor: false
+    default property alias trailing: foldTrailing.data
+    signal toggled()
+    signal hovered()
+
+    implicitHeight: foldText.implicitHeight + (foldable ? Style.space(12) : 0)
+
+    // The highlight reaches past the edges, so the title lines up with the
+    // other sections' titles.
+    CursorSurface {
+      anchors.fill: parent
+      anchors.leftMargin: -Style.space(6)
+      anchors.rightMargin: -Style.space(6)
+      visible: fold.foldable
+      hasCursor: fold.hasCursor
+      foreground: root.bar.foreground
+    }
+
+    Column {
+      id: foldText
+      anchors.left: parent.left
+      anchors.right: foldTrailing.left
+      anchors.rightMargin: foldTrailing.width > 0 ? Style.space(10) : 0
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(3)
+
+      PanelSectionHeader {
+        width: parent.width
+        text: fold.title
+        elide: Text.ElideRight
+        foreground: root.bar.foreground
+        fontFamily: root.bar.fontFamily
+      }
+
+      InfoLabel {
+        visible: fold.foldable && fold.summary !== ""
+        width: parent.width
+        text: fold.summary
+        elide: Text.ElideRight
+      }
+
+      Text {
+        visible: fold.foldable && fold.warning !== ""
+        width: parent.width
+        textFormat: Text.PlainText
+        text: "󰀦  " + fold.warning
+        color: fold.warningColor
+        font.family: root.bar.fontFamily
+        font.pixelSize: Style.font.caption
+        elide: Text.ElideRight
+      }
+    }
+
+    Row {
+      id: foldTrailing
+      anchors.right: foldChevron.left
+      anchors.rightMargin: width > 0 ? Style.space(10) : 0
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(6)
+    }
+
+    Text {
+      id: foldChevron
+      visible: fold.foldable
+      width: visible ? implicitWidth : 0
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      textFormat: Text.PlainText
+      text: fold.open ? "\u{F0143}" : "\u{F0140}"
+      color: root.bar.foreground
+      opacity: 0.7
+      font.family: root.bar.fontFamily
+      font.pixelSize: Style.font.body
+    }
+
+    MouseArea {
+      anchors.fill: parent
+      enabled: fold.foldable
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onContainsMouseChanged: if (containsMouse) fold.hovered()
+      onClicked: fold.toggled()
+    }
   }
 
   component InfoLabel: Text {

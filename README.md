@@ -4,7 +4,15 @@ One battery icon in the Omarchy bar that does the job of two: Omarchy's Power
 panel, plus a power plan for the idle timers, the lid and the power profile,
 set separately for **on battery** and **plugged in**, the way Windows does it.
 
-<img src="preview.png" alt="The Omapowerplan panel: battery, power profile, history, battery saver, the power plan per power source, and the low-battery rules" width="400">
+<img src="preview.png" alt="The Omapowerplan panel: battery, power profile, the pinned battery history, battery saver, and the power plan and low-battery rules folded to one line each" width="400">
+
+The panel stays short. The battery history, the power plan and the low-battery
+rules fold away, one open at a time, and each folded section says in a line
+what it holds: the plan, for instance, says what applies right now ("Now
+plugged in: Performance · Lock 5 min · Sleep Off"). A problem stays in sight on
+its header, such as a sleep nothing watches or a setting that failed. **Pin**
+keeps the battery history open above the others; the pin is saved with the
+widget's bar entry, like the percentage.
 
 - **Battery:** the header, charge bar, stats, 24-hour history and charge limit,
   as in Omarchy's own Power panel. The **Battery saver** switch says what it
@@ -48,8 +56,8 @@ set separately for **on battery** and **plugged in**, the way Windows does it.
     in Windows: Omarchy's choice, Nothing and Displays off leave clamshell mode
     (only the laptop screen goes off), while Sleep and Hibernate still act. A
     line under the grid says which, in the warning colour for the second.
-  - The column for the source in use has its heading in bold, and a line
-    under the grid shows what applies right now.
+  - The column for the source in use has its heading in bold, and the
+    section's own line says what applies right now.
   - When you plug in or unplug, the timers switch over at once.
 - **When the battery is low:** choose a level and what happens there.
   - Low battery (5–80%) can do nothing, notify you, switch to Power-saver, or
