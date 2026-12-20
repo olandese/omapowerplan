@@ -321,7 +321,8 @@ Item {
         "-u", message.urgency, message.headline, message.description])
     ])
     pumpBatteryActions()
-    runSleepLog(["sleep-log", "told"])
+    // After the run that told it has finished its step.
+    Qt.callLater(function() { root.runSleepLog(["sleep-log", "told"]) })
   }
 
   function finishSleepLogStep(step) {
@@ -1232,12 +1233,13 @@ Item {
     stdout: StdioCollector { waitForEnd: true }
     stderr: SplitParser { onRead: function(line) { console.info(line) } }
     onExited: function(exitCode, exitStatus) {
+      // The step first: taking the log can queue the next run.
+      var step = root.sleepLogStep
+      root.sleepLogStep = ""
       // A run cut off keeps the log as it was, but its step still finishes:
       // the sleep it holds back must go on.
       if (!OmapowerplanBridge.Bridge.timedOut("sleepLogProcess", sleepLogProcess, exitCode, exitStatus))
         root.takeSleepLog(sleepLogProcess.stdout.text)
-      var step = root.sleepLogStep
-      root.sleepLogStep = ""
       // Deferred: the process still reports running while it signals exit.
       Qt.callLater(function() {
         root.finishSleepLogStep(step)
