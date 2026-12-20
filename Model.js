@@ -396,6 +396,36 @@ function displayFollowsLock(displaySeconds, cap) {
   return cap > 0 && (!(display > 0) || display >= cap)
 }
 
+// ---------- A hibernation test's outcome, as a notification ----------
+// test is the sleep log's test (omapowerplan.py test-hibernate); clock(s)
+// gives the time of day for seconds since 1970. null for a test still
+// under way.
+function hibernateTestMessage(test, clock) {
+  if (!test) return null
+  var time = function(seconds) { return typeof clock === "function" ? clock(seconds) : String(seconds) }
+  var good = { glyph: "\u{F04B2}", urgency: "normal" }
+  var bad = { glyph: "\u{F0026}", urgency: "critical" }
+  var make = function(kind, headline, description) {
+    return { glyph: kind.glyph, urgency: kind.urgency, headline: headline, description: description }
+  }
+  if (test.state === "resumed" && test.hibernated === true)
+    return make(good, "Hibernation works", "The test hibernated and came back at " + time(test.resumedAt) + ".")
+  if (test.state === "resumed")
+    return make(good, "Hibernation test came back", "Back at " + time(test.resumedAt)
+      + ". The system journal doesn't say whether it hibernated.")
+  if (test.state === "refused")
+    return make(bad, "Hibernation test didn't start", "systemctl said: " + String(test.reason || ""))
+  if (test.state === "failed")
+    return make(bad, "Hibernation failed", test.reason ? "The computer didn't hibernate: " + String(test.reason) + "."
+      : "The computer didn't hibernate.")
+  if (test.state === "no-resume")
+    return make(bad, "Hibernation didn't resume", "The test at " + time(test.at)
+      + " started the computer fresh. Don't rely on hibernation here yet.")
+  if (test.state === "lost")
+    return make(good, "Hibernation test left no trace", "Try it again from the panel.")
+  return null
+}
+
 // ---------- What a sleep costs ----------
 // The sleeps omapowerplan.py sleep-log keeps, oldest first. A typical rate
 // for light sleep shows once this many sleeps tell it.

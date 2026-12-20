@@ -541,6 +541,27 @@ test("folded, Battery saver says what the battery does now", () => {
   assert.equal(powerModel.saverSummary("firmware", "off", 0, 0, tr), "Off: charges to 100%");
 });
 
+test("a hibernation test's outcome reads as a notification", () => {
+  const clock = (seconds) => "t" + seconds;
+  const works = model.hibernateTestMessage({ state: "resumed", hibernated: true, resumedAt: 100, at: 10 }, clock);
+  assert.equal(works.headline, "Hibernation works");
+  assert.equal(works.description, "The test hibernated and came back at t100.");
+  assert.equal(works.urgency, "normal");
+  assert.equal(model.hibernateTestMessage({ state: "resumed", hibernated: null, resumedAt: 100 }, clock).headline,
+    "Hibernation test came back");
+  const refused = model.hibernateTestMessage({ state: "refused", reason: "Sleep verb not supported" }, clock);
+  assert.equal(refused.description, "systemctl said: Sleep verb not supported");
+  assert.equal(refused.urgency, "critical");
+  assert.equal(model.hibernateTestMessage({ state: "failed", reason: "Device or resource busy" }, clock).description,
+    "The computer didn't hibernate: Device or resource busy.");
+  assert.equal(model.hibernateTestMessage({ state: "failed" }, clock).description, "The computer didn't hibernate.");
+  assert.equal(model.hibernateTestMessage({ state: "no-resume", at: 10 }, clock).description,
+    "The test at t10 started the computer fresh. Don't rely on hibernation here yet.");
+  assert.equal(model.hibernateTestMessage({ state: "lost" }, clock).headline, "Hibernation test left no trace");
+  assert.equal(model.hibernateTestMessage({ state: "pending" }, clock), null);
+  assert.equal(model.hibernateTestMessage(null, clock), null);
+});
+
 function sleep(hours, from, to, extra) {
   return Object.assign({ start: 1000, end: 1000 + hours * 3600, from: from, to: to,
     power: "battery", kind: "light", hibernatedAt: null, rate: (from - to) / hours, watts: null }, extra || {});

@@ -1488,5 +1488,34 @@ class HibernateTestTest(SleepLogFixture):
         self.assertEqual(self.step("end", at + 1810)["test"]["state"], "resumed")
 
 
+    def test_an_outcome_is_told_once(self):
+        at, log = self.hibernate_and_wake(lambda at: slept("hibernate", at + 3, at + 3599))
+        self.assertIs(log["test"]["told"], False)
+        told = self.step("told", at + 3700)["test"]
+        self.assertIs(told["told"], True)
+        self.assertEqual({k: v for k, v in told.items() if k != "told"},
+                         {k: v for k, v in log["test"].items() if k != "told"})
+        # Waking again leaves a told outcome told.
+        self.assertIs(self.step("end", at + 3800)["test"]["told"], True)
+
+    def test_every_outcome_starts_untold(self):
+        self.fake_systemctl(1, "Call to Hibernate failed: Sleep verb not supported")
+        self.assertIs(self.run_test_hibernate()["told"], False)
+        self.fake_systemctl(0)
+        at = self.run_test_hibernate()["at"]
+        self.assertNotIn("told", self.step("recover", at + 30)["test"])
+        self.assertIs(self.step("recover", at + 600)["test"]["told"], False)
+        at = self.run_test_hibernate()["at"]
+        self.step("begin", at + 1)
+        self.boot.write_text("second-boot\n", encoding="utf-8")
+        self.assertIs(self.step("recover", at + 600)["test"]["told"], False)
+
+    def test_a_test_from_before_told_is_never_told(self):
+        at, log = self.hibernate_and_wake(lambda at: slept("hibernate", at + 3, at + 3599))
+        old = {k: v for k, v in log["test"].items() if k != "told"}
+        stored = json.loads(self.log.read_text(encoding="utf-8"))
+        self.log.write_text(json.dumps({**stored, "test": old}), encoding="utf-8")
+        self.assertNotIn("told", self.step("told", at + 3700)["test"])
+
 if __name__ == "__main__":
     unittest.main()

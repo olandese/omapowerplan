@@ -251,8 +251,11 @@ terminal. The row also says when it cannot work:
 **Test it once before relying on it.** Some graphics drivers fail to resume.
 Once hibernation is set up, **Test…** under the grid hibernates right away,
 after asking, the way every hibernation the plan asks for does
-(`systemctl hibernate`). Save your work first. Then the line says how it
-went:
+(`systemctl hibernate`). Save your work first. The computer turns off; when
+you turn it on, it starts up as usual (with an encrypted disk, it asks for
+the disk password, as at every start), and then you are back where you left
+off: that is the resume, not a fresh start. A notification and the line
+under the grid say how it went:
 
 - it hibernated and came back, and when;
 - systemctl refused, and what it said;

@@ -133,7 +133,7 @@
   "omapowerplan.hibernate.restart": "Restart the computer once the setup has finished",
   "omapowerplan.hibernate.test": "Test…",
   "omapowerplan.hibernate.testHint": "Test hibernation once before relying on it: some graphics drivers fail to resume.",
-  "omapowerplan.hibernate.testAsk": "Hibernate now to test it? Save your work first: if it fails to resume, the computer starts fresh.",
+  "omapowerplan.hibernate.testAsk": "Hibernate now to test it? The laptop turns off. When you turn it on, it starts up as usual, asking for the disk password if the disk is encrypted, and then you are back where you left off. Save your work first: if it fails to resume, the computer starts fresh.",
   "omapowerplan.hibernate.testGo": "Hibernate",
   "omapowerplan.hibernate.testRunning": "Hibernating…",
   "omapowerplan.hibernate.testResumed": "Hibernation works: the test came back at %1.",

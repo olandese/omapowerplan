@@ -1292,7 +1292,7 @@ def parser() -> argparse.ArgumentParser:
     sleep_now.add_argument("--idle", action="store_true",
                            help="requested by the idle timer: back off while a sleep inhibitor is held")
     sleep_log = commands.add_parser("sleep-log", help="note the battery going into and coming out of a sleep")
-    sleep_log.add_argument("step", choices=("begin", "wake", "end", "recover", "show"))
+    sleep_log.add_argument("step", choices=("begin", "wake", "end", "recover", "told", "show"))
     sleep_log.add_argument("--on-battery", choices=("yes", "no"),
                            help="the service's power source, used when the kernel shows no charger")
     sleep_log.add_argument("--final", action="store_true",
@@ -1843,7 +1843,7 @@ def settle_hibernate_test(log: dict[str, Any], now: float, events: list[dict[str
     if woke is None:
         woke = next((event["time"] for event in events if not event["start"] and event["time"] >= at), None)
     if woke is not None and woke >= at:
-        log["test"] = hibernate_test_result(test, events, woke)
+        log["test"] = {**hibernate_test_result(test, events, woke), "told": False}
 
 
 def refusal_reason(stderr: str, code: int) -> str:
@@ -1873,7 +1873,7 @@ def test_hibernate(now: float) -> dict[str, Any]:
         reason = str(error)
     if reason is not None:
         log = load_sleep_log()
-        log["test"] = {**test, "state": "refused", "reason": reason}
+        log["test"] = {**test, "state": "refused", "reason": reason, "told": False}
         save_sleep_log(log)
     return log
 
@@ -1937,6 +1937,18 @@ def sleep_log_end(fallback_on_battery: bool | None, now: float, final: bool) -> 
     return {**log, "waiting": False}
 
 
+def sleep_log_told() -> dict[str, Any]:
+    """The service has told the test's outcome (a notification): it is not
+    told again. An outcome is "told": False from when it is known; tests
+    from before that have no "told" and are never told."""
+    log = load_sleep_log()
+    test = log["test"]
+    if test and test.get("told") is False:
+        log["test"] = {**test, "told": True}
+        save_sleep_log(log)
+    return log
+
+
 def sleep_log_recover(now: float) -> dict[str, Any]:
     """At the service's start: settle a note left by a shell that stopped
     during a sleep or right after it. From another boot, the computer never
@@ -1947,7 +1959,7 @@ def sleep_log_recover(now: float) -> dict[str, Any]:
     pending = log["pending"]
     test = log["test"]
     if test and test.get("state") == "pending" and test.get("boot") and test["boot"] != boot_id():
-        log["test"] = {**test, "state": "no-resume"}
+        log["test"] = {**test, "state": "no-resume", "told": False}
     if not pending:
         settle_hibernate_test(log, now)
     elif pending.get("boot") and pending["boot"] != boot_id() and "woke" not in pending:
@@ -1962,7 +1974,7 @@ def sleep_log_recover(now: float) -> dict[str, Any]:
         finish_sleep(log, battery_reading() if recent else None, now)
     test = log["test"]
     if test and test.get("state") == "pending" and now - float(test["at"]) > HIBERNATE_TEST_LOST_SECONDS:
-        log["test"] = {**test, "state": "lost"}
+        log["test"] = {**test, "state": "lost", "told": False}
     if json.dumps(log, sort_keys=True) != original:
         save_sleep_log(log)
     return log
@@ -2023,6 +2035,8 @@ def main() -> int:
                 config = sleep_log_end(fallback, now, args.final)
             elif args.step == "recover":
                 config = sleep_log_recover(now)
+            elif args.step == "told":
+                config = sleep_log_told()
             else:
                 config = load_sleep_log()
         elif args.command == "test-hibernate":

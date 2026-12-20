@@ -305,6 +305,23 @@ Item {
     try { log = JSON.parse(String(text)) } catch (error) { log = null }
     root.sleepLogWaiting = !!(log && log.waiting === true)
     if (log && Array.isArray(log.sleeps)) root.sleepLog = log
+    if (log && log.test && log.test.told === false) tellHibernateTest(log.test)
+  }
+
+  // A test's outcome, as a notification: the computer comes back to the lock
+  // screen, or starts fresh, and the panel's line is easy to miss. Told once
+  // (sleep-log told); the helper marks an outcome untold when it learns it.
+  function tellHibernateTest(test) {
+    var message = Model.hibernateTestMessage(test, function(seconds) {
+      return Qt.formatDateTime(new Date(Number(seconds) * 1000), "HH:mm")
+    })
+    if (!message) return
+    root.batteryActionQueue = root.batteryActionQueue.concat([
+      TimeLimit.limited("omarchy", ["omarchy-notification-send", "--app-name", "Omapowerplan", "-g", message.glyph,
+        "-u", message.urgency, message.headline, message.description])
+    ])
+    pumpBatteryActions()
+    runSleepLog(["sleep-log", "told"])
   }
 
   function finishSleepLogStep(step) {
@@ -1272,8 +1289,9 @@ Item {
         internalDisplay: root.internalDisplay,
         hibernateAvailable: root.hibernateAvailable,
         suspendThenHibernateAvailable: root.suspendThenHibernateAvailable,
-        hibernateDiagnostic: root.hibernateDiagnostic,
-        hibernateReason: root.hibernateReason,
+        // Why hibernation is unavailable: nothing once logind offers it.
+        hibernateDiagnostic: root.hibernateAvailable ? "" : root.hibernateDiagnostic,
+        hibernateReason: root.hibernateAvailable ? "" : root.hibernateReason,
         hibernateSetupAvailable: root.hibernateSetupAvailable,
         hibernateAfterSleep: root.hibernateAfterSleep,
         sleepConfig: root.sleepConfigStatus,
