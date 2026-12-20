@@ -13,8 +13,9 @@ set separately for **on battery** and **plugged in**, the way Windows does it.
 - **Power plan:** power profile, keyboard light, screensaver, displays off,
   lock, sleep, hibernate and lid closed, each set for on battery and for
   plugged in. When you plug in or unplug, the plan switches over at once.
-- **When the battery is low:** notify you, switch to Power-saver, sleep,
-  hibernate or shut down, at the levels you choose.
+- **Battery rules:** at the levels you choose, notify you, switch to
+  Power-saver, sleep, hibernate or shut down when the battery runs low, or
+  remind you to unplug once it has charged.
 - **One widget instead of two:** it replaces Omarchy's Power widget and
   [Sandman](https://github.com/lgse/sandman), and keeps your Sandman timers.
 
@@ -82,7 +83,7 @@ To open the panel from a key instead, bind
 
 ### The panel
 
-The panel stays short. The battery history, the power plan and the low-battery
+The panel stays short. The battery history, the power plan and the battery
 rules fold away, one open at a time: click a section's header to open or close
 it. Each folded section says in a line what it holds: the plan, for instance,
 says what applies right now ("Now plugged in: Performance · Lock 5 min · Sleep
@@ -171,7 +172,7 @@ from the list:
   (only the laptop screen goes off), while Sleep and Hibernate still act. A
   line under the grid says which, in the warning colour for the second.
 
-### When the battery is low
+### Battery rules
 
 <img src="screenshots/low-battery.png" alt="The When the battery is low section unfolded: Low battery at 20% switches to Power-saver and notifies, Critical battery at 5% hibernates, with notes underneath on what covers the time asleep" width="520">
 
@@ -181,11 +182,15 @@ Choose a level and what happens there:
   or both. Power-saver lasts until you plug in.
 - **Critical battery** (3–30%) can do nothing, notify you, sleep, hibernate
   or shut down.
+- **High battery** (60–100%) is for charging: it can do nothing or remind
+  you to unplug the charger, to spare the battery.
 
-Each rule acts once each time the battery runs down, and only while the
-computer is awake. The lines under the rules say what covers the time it
-sleeps; in the picture, the warning in yellow says that nothing does yet,
-and how to change that (see [Hibernation](#hibernation)).
+Low and Critical act once each time the battery runs down, High once each
+time it charges up past its level. The rules act only while the computer is
+awake. The lines under the rules say what covers the time it sleeps; in the
+picture, the warning in yellow says that nothing does yet, and how to change
+that (see [Hibernation](#hibernation)). When Battery saver already stops the
+charge short of full, a line says so: High battery then has little to add.
 
 ## Hibernation
 
@@ -256,7 +261,7 @@ what UPower does on its own: its level and action are read from
   - The top-level values apply on both sources.
   - `ac` and `battery` hold only the settings that differ on that source. A
     value set the same on both is stored once, at the top level.
-  - `lowBattery` and `criticalBattery` hold the two rules.
+  - `lowBattery`, `criticalBattery` and `highBattery` hold the three rules.
 - **Screensaver and Lock:** these are Omarchy's own timers. Omapowerplan writes the
   values for the source in use to `~/.config/omarchy/shell.json`, and rewrites
   them when the source changes.
@@ -295,6 +300,9 @@ what UPower does on its own: its level and action are read from
     the Plugged in profile.
   - Omarchy's own warning at 10% and UPower's last-resort action at 2% stay as
     they are.
+- **High battery:** the mirror of the low rule. It acts once per charge, when
+  the level is crossed going up while plugged in, and unplugging resets it.
+  Plugged in already past the level, it waits for the next charge.
 
 ## Command line
 
@@ -308,6 +316,7 @@ omarchy-shell olandese.omapowerplan set keyboard 0 battery         # percent, of
 omarchy-shell olandese.omapowerplan inherit sleep battery          # follow the top-level value again
 omarchy-shell olandese.omapowerplan setPowerProfile battery power-saver
 omarchy-shell olandese.omapowerplan setBatteryRule low 20 saver    # -1 or "" keeps that part
+omarchy-shell olandese.omapowerplan setBatteryRule high 80 notify  # low, critical or high
 omarchy-shell olandese.omapowerplan set hibernate low-battery default
 omarchy-shell olandese.omapowerplan applyHibernate                 # write systemd's setting (asks for the password)
 omarchy-shell olandese.omapowerplan setUpHibernation               # Omarchy's hibernation setup, in a terminal

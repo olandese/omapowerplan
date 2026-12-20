@@ -171,7 +171,7 @@ Panel {
     if (service && service.lidPresent) rows.push("lid")
     return rows
   }
-  readonly property var ruleKinds: batteryPresent ? ["low", "critical"] : []
+  readonly property var ruleKinds: batteryPresent ? ["low", "critical", "high"] : []
 
   // ---------- Hibernation ----------
   readonly property bool hibernateUsable: !!service && service.suspendThenHibernateAvailable
@@ -328,7 +328,7 @@ Panel {
     : (dockedLidAction === "sleep" ? tr("omapowerplan.lid.dockedSleep")
     : (dockedLidAction === "hibernate" ? tr("omapowerplan.lid.dockedHibernate") : ""))
 
-  // ---------- Below the low-battery rules ----------
+  // ---------- Below the battery rules ----------
   // When UPower acts on its own (omapowerplan.py upower-policy), read on open.
   property var upowerPolicy: null
 
@@ -361,6 +361,10 @@ Panel {
     var name = actions[String(policy.action || "").toLowerCase()] || "unknown"
     return tr("omapowerplan.rules.upower." + name).arg(when)
   }
+  // Battery saver already spares the battery: say so under the high rule. The
+  // limit in force is the one the charge bar marks.
+  readonly property string highRuleNote: PowerModel.highRuleNote(Math.round(root.limitTickFraction * 100),
+    root.limitKind === "firmware" && root.activeChargeLimit === "on", root.tr, Commons.I18n.formatNumber)
 
   // ---------- The lock screen's own display-off ----------
   // How long after locking the lock screen turns the displays off (seconds),
@@ -511,7 +515,7 @@ Panel {
     var options = []
     if (part === "level") {
       var levels = Model.batteryLevelPresets[kind]
-      var current = config[kind === "low" ? "lowBattery" : "criticalBattery"].level
+      var current = config[kind + "Battery"].level
       if (levels.indexOf(current) < 0) levels = levels.concat([current]).sort(function(a, b) { return a - b })
       for (var i = 0; i < levels.length; i++)
         options.push({ value: String(levels[i]), label: Commons.I18n.formatNumber(levels[i]) + "%" })
@@ -526,7 +530,7 @@ Panel {
   }
 
   function ruleValue(kind, part) {
-    var rule = config[kind === "low" ? "lowBattery" : "criticalBattery"]
+    var rule = config[kind + "Battery"]
     return part === "level" ? String(rule.level) : rule.action
   }
 
@@ -554,7 +558,11 @@ Panel {
   // A problem stays in sight on a folded section's header.
   readonly property string planError: service ? (service.lastError || service.profileError) : ""
   readonly property string planWarning: planError !== "" ? planError : sleepConfigNote
-  readonly property string lowSummary: ruleKinds.map(function(kind) {
+  // A high rule that does nothing is left out: "80%: Do nothing" beside the
+  // low levels would read as one of them.
+  readonly property string lowSummary: ruleKinds.filter(function(kind) {
+    return kind !== "high" || ruleValue(kind, "action") !== "nothing"
+  }).map(function(kind) {
     return tr("omapowerplan.rules.summaryItem")
       .arg(Commons.I18n.formatNumber(Number(ruleValue(kind, "level"))) + "%")
       .arg(batteryActionLabel(ruleValue(kind, "action")))
@@ -1973,7 +1981,7 @@ Panel {
             }
           }
 
-          // ---------- When the battery runs low ----------
+          // ---------- Battery rules: running low, and charged up ----------
           PanelSeparator {
             visible: root.batteryPresent
             foreground: root.bar.foreground
@@ -2065,6 +2073,7 @@ Panel {
             Repeater {
               model: [
                 { text: root.tr("omapowerplan.rules.once"), warn: false },
+                { text: root.highRuleNote, warn: false },
                 { text: root.sleepCoverText, warn: !root.sleepHibernates },
                 { text: root.lowRuleUsesSaver ? root.tr("omapowerplan.rules.saverEnds") : "", warn: false },
                 { text: root.upowerText, warn: false }

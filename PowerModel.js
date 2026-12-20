@@ -144,6 +144,18 @@ function chargeLimitLabel(batteryInfo, tr, fmt) {
   return t("power.chargeLimitTo", "Charge to only %1").replace("%1", localizeReading(info.limit_end + "%", fmt))
 }
 
+// Under the high-battery rule, when Battery saver already spares the battery:
+// limitPercent is the charge limit in force (0 for none or unknown), modeOn a
+// firmware charge mode with no percentage. "" when neither is on, or the
+// limit is off for a top-up to 100%.
+function highRuleNote(limitPercent, modeOn, tr, fmt) {
+  var t = typeof tr === "function" ? tr : function(key) { return key }
+  var f = typeof fmt === "function" ? fmt : function(v) { return String(v) }
+  var limit = Math.round(Number(limitPercent))
+  if (limit > 0 && limit < 100) return t("omapowerplan.rules.high.limit").replace("%1", f(limit) + "%")
+  return modeOn ? t("omapowerplan.rules.high.mode") : ""
+}
+
 function formatSleepShort(batteryInfo, fmt) {
   var info = batteryInfo || {}
   if (!info.sleep_duration) return ""
@@ -252,6 +264,7 @@ if (typeof module !== "undefined") {
     localizeReading: localizeReading,
     chargeLimitFraction: chargeLimitFraction,
     chargeLimitLabel: chargeLimitLabel,
+    highRuleNote: highRuleNote,
     formatSleepShort: formatSleepShort,
     formatSleepTooltip: formatSleepTooltip,
     isLowS0ix: isLowS0ix,

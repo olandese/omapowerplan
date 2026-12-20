@@ -68,17 +68,19 @@ TIMESPAN_UNITS = {
     "M": 2629800, "month": 2629800, "months": 2629800,
     "y": 31557600, "year": 31557600, "years": 31557600,
 }
-# What to do when the battery drops below a level. UPower takes its own
-# last-resort action at PercentageAction (2% by default), so the critical level
-# stays above that.
+# What to do when the battery drops below a level, or for "high" charges up
+# past one. UPower takes its own last-resort action at PercentageAction (2% by
+# default), so the critical level stays above that.
 BATTERY_ACTIONS = {
     "low": ("nothing", "notify", "saver", "saver-notify"),
     "critical": ("nothing", "notify", "sleep", "hibernate", "poweroff"),
+    "high": ("nothing", "notify"),
 }
-BATTERY_LEVELS = {"low": (5, 80), "critical": (3, 30)}
+BATTERY_LEVELS = {"low": (5, 80), "critical": (3, 30), "high": (60, 100)}
 DEFAULT_BATTERY = {
     "low": {"level": 20, "action": "nothing"},
     "critical": {"level": 5, "action": "nothing"},
+    "high": {"level": 80, "action": "nothing"},
 }
 SYSTEMD_SLEEP_CONFIG = Path("/etc/systemd/sleep.conf.d/90-omapowerplan.conf")
 
@@ -312,7 +314,7 @@ def effective_config(config: dict[str, Any], source: str) -> dict[str, int | str
 
 
 def battery_rule(value: Any, kind: str) -> dict[str, int | str]:
-    """A low or critical battery rule; unusable fields fall back to the default."""
+    """A low, critical or high battery rule; unusable fields fall back to the default."""
     default = DEFAULT_BATTERY[kind]
     rule = value if isinstance(value, dict) else {}
     level = rule.get("level")
@@ -410,6 +412,7 @@ def current_config() -> dict[str, int | str]:
         "battery": normalized_overrides(stored.get("battery")),
         "lowBattery": battery_rule(stored.get("lowBattery"), "low"),
         "criticalBattery": battery_rule(stored.get("criticalBattery"), "critical"),
+        "highBattery": battery_rule(stored.get("highBattery"), "high"),
     }
 
 
@@ -747,7 +750,7 @@ def sleep_config_status(config: dict[str, Any], battery_present: bool) -> dict[s
 
 def set_battery_rule(kind: str, level: int | None, action: str | None) -> dict[str, Any]:
     config = current_config()
-    key = "lowBattery" if kind == "low" else "criticalBattery"
+    key = f"{kind}Battery"
     rule = dict(config[key])
     if level is not None:
         low, high = BATTERY_LEVELS[kind]
@@ -1215,7 +1218,7 @@ def parser() -> argparse.ArgumentParser:
     keyboard.add_argument("level", type=keyboard_argument,
                           help=f"a percentage, 0 or off for off, or {KEYBOARD_UNCHANGED} to leave it alone")
     add_source_arguments(keyboard)
-    rule = commands.add_parser("set-battery-rule", help="what to do when the battery runs low")
+    rule = commands.add_parser("set-battery-rule", help="what to do when the battery runs low, or charges up")
     rule.add_argument("kind", choices=tuple(BATTERY_ACTIONS))
     rule.add_argument("--level", type=int)
     rule.add_argument("--action")

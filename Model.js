@@ -26,14 +26,17 @@ var sources = ["ac", "battery"]
 var timeoutKeys = ["screensaver", "display", "lock", "sleep"]
 var batteryActions = {
   low: ["nothing", "notify", "saver", "saver-notify"],
-  critical: ["nothing", "notify", "sleep", "hibernate", "poweroff"]
+  critical: ["nothing", "notify", "sleep", "hibernate", "poweroff"],
+  high: ["nothing", "notify"]
 }
 // UPower takes its own last-resort action at 2%, so critical stays above it.
-var batteryLevelRange = { low: [5, 80], critical: [3, 30] }
-var batteryLevelPresets = { low: [10, 15, 20, 25, 30, 40, 50], critical: [3, 5, 7, 10, 15] }
+// High is for charging: the level to unplug at.
+var batteryLevelRange = { low: [5, 80], critical: [3, 30], high: [60, 100] }
+var batteryLevelPresets = { low: [10, 15, 20, 25, 30, 40, 50], critical: [3, 5, 7, 10, 15], high: [80, 85, 90, 95, 100] }
 var defaultBatteryRules = {
   low: { level: 20, action: "nothing" },
-  critical: { level: 5, action: "nothing" }
+  critical: { level: 5, action: "nothing" },
+  high: { level: 80, action: "nothing" }
 }
 
 var maxTimeoutSeconds = 7 * 24 * 60 * 60
@@ -180,7 +183,8 @@ function parseConfig(raw) {
     ac: normalizedOverrides(parsed.ac),
     battery: normalizedOverrides(parsed.battery),
     lowBattery: batteryRule(parsed.lowBattery, "low"),
-    criticalBattery: batteryRule(parsed.criticalBattery, "critical")
+    criticalBattery: batteryRule(parsed.criticalBattery, "critical"),
+    highBattery: batteryRule(parsed.highBattery, "high")
   }
 }
 
@@ -263,16 +267,26 @@ function batteryActionLabel(action) {
 // fire on the first reading (switching to Power saver at login is harmless),
 // but the critical one only when the level is crossed while the shell runs,
 // so a login on a nearly flat battery is not met with an instant shutdown.
+// The high action is their mirror while plugged in: once per charge, when
+// the level is crossed going up (previousPlugged is the reading before, on
+// the charger), and unplugging re-arms it. Plugged in already past the level,
+// there is nothing to say until the next charge.
 function batteryStep(state) {
   var s = state || {}
-  var result = { lowFired: !!s.lowFired, criticalFired: !!s.criticalFired, runLow: false, runCritical: false }
-  if (!s.onBattery || !(s.percentage >= 0)) {
-    if (!s.onBattery) {
-      result.lowFired = false
-      result.criticalFired = false
+  var result = { lowFired: !!s.lowFired, criticalFired: !!s.criticalFired, highFired: !!s.highFired,
+    runLow: false, runCritical: false, runHigh: false }
+  if (!s.onBattery) {
+    result.lowFired = false
+    result.criticalFired = false
+    var high = s.high || defaultBatteryRules.high
+    if (s.percentage >= 0 && !result.highFired && high.action !== "nothing" && s.percentage >= high.level) {
+      result.highFired = true
+      result.runHigh = s.previousPlugged >= 0 && s.previousPlugged < high.level
     }
     return result
   }
+  result.highFired = false
+  if (!(s.percentage >= 0)) return result
   var low = s.low || defaultBatteryRules.low
   var critical = s.critical || defaultBatteryRules.critical
   if (!result.lowFired && low.action !== "nothing" && s.percentage <= low.level) {

@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_RULES = {
     "lowBattery": {"level": 20, "action": "nothing"},
     "criticalBattery": {"level": 5, "action": "nothing"},
+    "highBattery": {"level": 80, "action": "nothing"},
 }
 HELPER = ROOT / "omapowerplan.py"
 
@@ -795,6 +796,14 @@ class OmapowerplanHelperTest(unittest.TestCase):
         self.assertEqual(config["lowBattery"], {"level": 25, "action": "saver"})
         config = self.run_helper("set-battery-rule", "critical", "--action", "hibernate")
         self.assertEqual(config["criticalBattery"], {"level": 5, "action": "hibernate"})
+
+    def test_high_battery_rule_is_stored(self):
+        self.run_helper("init")
+        config = self.run_helper("set-battery-rule", "high", "--level", "90", "--action", "notify")
+        self.assertEqual(config["highBattery"], {"level": 90, "action": "notify"})
+        self.assertEqual(config["lowBattery"], DEFAULT_RULES["lowBattery"])
+        self.run_helper_expecting_failure("set-battery-rule", "high", "--level", "50")
+        self.run_helper_expecting_failure("set-battery-rule", "high", "--action", "saver")
 
     def test_critical_level_stays_above_upowers_own_action(self):
         self.run_helper("init")
