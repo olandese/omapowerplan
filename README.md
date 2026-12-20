@@ -263,6 +263,22 @@ under the grid say how it went:
 - it never resumed: the computer started fresh. The attempt is noted before
   hibernating, so the next start, with a new boot, tells it.
 
+**If it turns itself back on.** A computer that starts up again right after
+hibernating, without anyone touching it, usually has firmware that handles
+the sleep state systemd hibernates into by default (ACPI S4, `platform`
+mode) badly; on a ThinkPad P14s it happened docked and undocked alike.
+Hibernating with a plain power-off instead fixes it, and changes nothing
+else: the session is saved and restored the same way.
+
+```sh
+sudo mkdir -p /etc/systemd/sleep.conf.d
+printf '[Sleep]\nHibernateMode=shutdown\n' | sudo tee /etc/systemd/sleep.conf.d/80-hibernate-shutdown.conf
+```
+
+It applies from the next hibernation; run **Test…** again to check that the
+computer stays off until you press the power button. To undo it, delete
+the file.
+
 **The choices On battery** (or in the single column, without a battery):
 
 - **Off:** going to sleep is a plain suspend.
