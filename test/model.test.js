@@ -347,3 +347,13 @@ test("the percentage OSD has a message for each state", () => {
   assert.equal(tr("omapowerplan.osd.percentageShown"), "Battery percentage shown");
   assert.equal(tr("omapowerplan.osd.percentageHidden"), "Battery percentage hidden");
 });
+
+test("a percentage limit's start shows only when it is below the end", () => {
+  assert.equal(powerModel.chargeLimitStart({ limit_mode: "threshold", limit_end: "80", limit_start: "75" }), 75);
+  // UPower reports 0 when the hardware has no start threshold.
+  assert.equal(powerModel.chargeLimitStart({ limit_mode: "threshold", limit_end: "80", limit_start: "0" }), 0);
+  assert.equal(powerModel.chargeLimitStart({ limit_mode: "threshold", limit_end: "80" }), 0);
+  assert.equal(powerModel.chargeLimitStart({ limit_mode: "threshold", limit_end: "80", limit_start: "80" }), 0);
+  // A firmware mode has no percentages at all.
+  assert.equal(powerModel.chargeLimitStart({ limit_mode: "firmware", limit_end: "80", limit_start: "75" }), 0);
+});

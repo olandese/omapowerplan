@@ -146,8 +146,11 @@ Panel {
     if (root.limitIsMode) return root.tr("omapowerplan.limit.mode." + state)
     var end = root.chargeLimitFraction > 0 ? Commons.I18n.formatNumber(Math.round(root.chargeLimitFraction * 100)) + "%" : ""
     if (state === "on" && end === "") return ""
-    var text = root.tr("omapowerplan.limit.threshold." + state)
-    return state === "on" ? text.arg(end) : text
+    if (state !== "on") return root.tr("omapowerplan.limit.threshold." + state)
+    var start = PowerModel.chargeLimitStart(root.batteryInfo)
+    return start > 0
+      ? root.tr("omapowerplan.limit.threshold.onRange").arg(end).arg(Commons.I18n.formatNumber(start) + "%")
+      : root.tr("omapowerplan.limit.threshold.on").arg(end)
   }
   readonly property real chargeLimitFraction: PowerModel.chargeLimitFraction(root.batteryInfo)
   readonly property string chargeLimitLabel: PowerModel.chargeLimitLabel(root.batteryInfo, root.tr, Commons.I18n.formatNumber)

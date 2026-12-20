@@ -137,6 +137,17 @@ function chargeLimitFraction(batteryInfo) {
   return n / 100
 }
 
+// Where charging starts again under a percentage limit, or 0 when the
+// hardware has no start threshold (UPower then reports 0) or reports one that
+// cannot be right next to the end.
+function chargeLimitStart(batteryInfo) {
+  var info = batteryInfo || {}
+  var end = chargeLimitFraction(info) * 100
+  var n = parseFloat(info.limit_start || "")
+  if (!end || isNaN(n) || n <= 0 || n >= end) return 0
+  return Math.round(n)
+}
+
 function chargeLimitLabel(batteryInfo, tr, fmt) {
   var t = typeof tr === "function" ? tr : function(key, english) { return english }
   var info = batteryInfo || {}
