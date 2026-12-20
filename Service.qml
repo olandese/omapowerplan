@@ -6,6 +6,7 @@ import Quickshell.Services.UPower
 import Quickshell.Wayland
 import "Model.js" as Model
 import "TimeLimit.js" as TimeLimit
+import "ChargeLimit.js" as ChargeLimit
 import "bridge" as OmapowerplanBridge
 
 // Omapowerplan's engine. The idle cycle (screensaver grace, displays off, sleep,
@@ -557,11 +558,71 @@ Item {
     return runHelper(args)
   }
 
+  // ---------- The battery's charge limit in the firmware ----------
+  // The thresholds the battery holds and the backend that can change them
+  // (omapowerplan.py charge-limit; ChargeLimit.js). Read at start, on each
+  // refresh and after each Apply….
+  property var chargeLimitInfo: null
+  property bool chargeLimitReadPending: false
+  property bool applyingChargeLimit: false
+  // The limit being applied, and pkexec's exit code once it has ended.
+  property var chargeLimitAsked: null
+  property int chargeLimitExitCode: -1
+  // How the last Apply… ended: "", "applied", "different", "cancelled" or
+  // "failed" (ChargeLimit.outcome).
+  property string chargeLimitResult: ""
+
+  function readChargeLimit() {
+    if (chargeLimitProcess.running) {
+      root.chargeLimitReadPending = true
+      return
+    }
+    chargeLimitProcess.running = true
+  }
+
+  // Ask for the password and set the limit in the firmware: end 100 is Off,
+  // start 0 none. The backend's fixed script (ChargeLimit.js) is the whole of
+  // what runs as root. Only ever on the user's request: nothing is applied
+  // again at startup, even where the hardware forgets.
+  function setChargeLimit(end, start) {
+    if (chargeLimitApplyProcess.running) return false
+    var info = root.chargeLimitInfo
+    var command = ChargeLimit.command(info, end, start)
+    if (!command) {
+      console.warn("omapowerplan: ignored a charge limit this battery does not take: " + end + " " + start)
+      return false
+    }
+    root.chargeLimitResult = ""
+    root.chargeLimitAsked = ChargeLimit.request(info, end, start)
+    root.chargeLimitExitCode = -1
+    root.applyingChargeLimit = true
+    // No time limit: pkexec waits for the user to type the password.
+    chargeLimitApplyProcess.command = command
+    chargeLimitApplyProcess.running = true
+    return true
+  }
+
+  // Once the thresholds have been read again: say how it went, and save the
+  // limit when the battery holds what was asked.
+  function finishChargeLimit() {
+    var info = root.chargeLimitInfo
+    var asked = root.chargeLimitAsked
+    var result = ChargeLimit.outcome(root.chargeLimitExitCode, asked, ChargeLimit.actual(info))
+    if (result === "applied")
+      runHelper(["set-charge-limit", String(asked.end), String(asked.start),
+        "--backend", String(info.backend), "--battery", String(info.battery)])
+    root.chargeLimitResult = result
+    root.chargeLimitExitCode = -1
+    root.applyingChargeLimit = false
+  }
+
   function refresh() {
     configFile.reload()
     reloadProfiles()
     diagnoseHibernation()
     if (root.configLoaded) checkSleepConfig(false)
+    if (!root.applyingChargeLimit) root.chargeLimitResult = ""
+    readChargeLimit()
   }
 
   function rearmIdleMonitor() {
@@ -918,6 +979,36 @@ Item {
   }
 
   Process {
+    id: chargeLimitProcess
+    command: TimeLimit.limited("helper", ["python3", root.helperPath, "charge-limit"])
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      if (!OmapowerplanBridge.Bridge.timedOut("chargeLimitProcess", chargeLimitProcess, exitCode, exitStatus)) {
+        try { root.chargeLimitInfo = JSON.parse(String(chargeLimitProcess.stdout.text)) || null } catch (error) { root.chargeLimitInfo = null }
+      }
+      // A read that began before the write ended may hold the old values.
+      if (root.chargeLimitReadPending) {
+        root.chargeLimitReadPending = false
+        Qt.callLater(root.readChargeLimit)
+        return
+      }
+      if (root.applyingChargeLimit && root.chargeLimitExitCode >= 0) root.finishChargeLimit()
+    }
+    Component.onCompleted: running = true
+  }
+
+  // No time limit (see setChargeLimit).
+  Process {
+    id: chargeLimitApplyProcess
+    stderr: SplitParser { onRead: function(line) { console.info("omapowerplan: " + line) } }
+    onExited: function(exitCode) {
+      root.chargeLimitExitCode = exitCode
+      // Then show what the battery holds, not what was asked.
+      root.readChargeLimit()
+    }
+  }
+
+  Process {
     id: profileProcess
     stderr: SplitParser { onRead: function(line) { console.info("omapowerplan: " + line) } }
     onExited: function(exitCode, exitStatus) {
@@ -1164,6 +1255,10 @@ Item {
         upowerOnBattery: root.upowerOnBattery,
         chargerGone: root.chargerGone,
         batteryPercent: root.batteryPercent,
+        // The charge limit in the firmware: the backend, what it takes, what
+        // the battery holds and what was last applied (ChargeLimit.status).
+        chargeLimit: ChargeLimit.status(root.chargeLimitInfo, root.configState.chargeLimit,
+          root.applyingChargeLimit, root.chargeLimitResult),
         config: root.configState,
         effective: root.effective,
         profiles: { available: root.availableProfiles, active: root.activeProfile,
@@ -1220,6 +1315,9 @@ Item {
     function overrideProfile(profile: string): bool { return root.overrideProfile(profile) }
     // kind: low, critical or high; level -1 or action "" keeps that part.
     function setBatteryRule(kind: string, level: int, action: string): bool { return root.setBatteryRule(kind, level, action) }
+    // The battery's charge limit in the firmware: stop at end (100: Off),
+    // start again below start (0: none). Asks for the password; saved once applied.
+    function setChargeLimit(end: int, start: int): bool { return root.setChargeLimit(end, start) }
     // bool, not void: qmllint (Qt 6.12) exits 255 on any `: void` annotation.
     function refresh(): bool { root.refresh(); return true }
     // Write systemd's sleep settings for the plan (asks for the password).

@@ -819,14 +819,24 @@ class OmapowerplanHelperTest(unittest.TestCase):
         self.assertEqual(config["lowBattery"], {"level": 20, "action": "saver"})
         self.assertEqual(config["criticalBattery"], DEFAULT_RULES["criticalBattery"])
 
-    def power_supplies(self, supplies):
-        root = Path(self.temporary.name) / "power_supply"
+    def power_supplies(self, supplies, modules=()):
+        # A fresh folder each time, so a test can try several layouts.
+        base = Path(tempfile.mkdtemp(dir=self.temporary.name))
+        root = base / "power_supply"
         for name, attributes in supplies.items():
             entry = root / name
             entry.mkdir(parents=True)
             for key, value in attributes.items():
                 (entry / key).write_text(value + "\n", encoding="utf-8")
         self.environment["OMAPOWERPLAN_POWER_SUPPLY_PATH"] = str(root)
+        # The loaded drivers (/sys/module), and UPower's threshold settings:
+        # a firmware mode only, as on the ThinkPad P14s, unless a test says.
+        module_root = base / "module"
+        module_root.mkdir()
+        for module in modules:
+            (module_root / module).mkdir()
+        self.environment["OMAPOWERPLAN_SYS_MODULE_PATH"] = str(module_root)
+        self.environment.setdefault("OMAPOWERPLAN_UPOWER_THRESHOLD_SETTINGS", "4")
 
     def test_line_power_sees_the_charger_unplugged(self):
         # The ThinkPad case: the AC adapter and both USB-C sources are offline.
@@ -857,21 +867,91 @@ class OmapowerplanHelperTest(unittest.TestCase):
         self.power_supplies({
             "AC": {"type": "Mains", "online": "1"},
             "BAT0": {"type": "Battery", "charge_start_threshold": "0", "charge_stop_threshold": "80"},
+        }, modules=("thinkpad_acpi",))
+        self.assertEqual(self.run_helper("charge-limit"), {
+            "battery": "BAT0", "end": 80, "start": None, "actual": {"end": 80, "start": 0},
+            "backend": "thinkpad", "startSupported": True, "upower": False,
         })
-        self.assertEqual(self.run_helper("charge-limit"), {"battery": "BAT0", "end": 80, "start": None})
 
     def test_charge_limit_reads_the_standard_names_with_a_start(self):
         self.power_supplies({
             "BAT1": {"type": "Battery", "charge_control_start_threshold": "75", "charge_control_end_threshold": "80"},
         })
-        self.assertEqual(self.run_helper("charge-limit"), {"battery": "BAT1", "end": 80, "start": 75})
+        self.assertEqual(self.run_helper("charge-limit"), {
+            "battery": "BAT1", "end": 80, "start": 75, "actual": {"end": 80, "start": 75},
+            "backend": None, "startSupported": False, "upower": False,
+        })
 
     def test_charge_limit_none_at_full_or_without_thresholds(self):
         self.power_supplies({
             "BAT0": {"type": "Battery", "charge_control_end_threshold": "100"},
             "hidpp_battery_0": {"type": "Battery", "scope": "Device", "charge_control_end_threshold": "60"},
         })
-        self.assertEqual(self.run_helper("charge-limit"), {"battery": "BAT0", "end": None, "start": None})
+        self.assertEqual(self.run_helper("charge-limit"), {
+            "battery": "BAT0", "end": None, "start": None, "actual": {"end": 100, "start": 0},
+            "backend": None, "startSupported": False, "upower": False,
+        })
+        self.environment["OMAPOWERPLAN_POWER_SUPPLY_PATH"] = str(Path(self.temporary.name) / "nothing")
+        self.assertEqual(self.run_helper("charge-limit"), {
+            "battery": None, "end": None, "start": None, "actual": None,
+            "backend": None, "startSupported": False, "upower": False,
+        })
+
+    # One row per charge limit backend case (omapowerplan.py
+    # CHARGE_LIMIT_BACKENDS): the drivers loaded, the battery's attributes,
+    # and the backend the helper must find, with or without a start threshold.
+    # A new backend adds rows, including ones it must not claim.
+    CHARGE_LIMIT_DETECTION = (
+        ("ThinkPad, older names", ("thinkpad_acpi",),
+         {"charge_start_threshold": "0", "charge_stop_threshold": "80"}, "thinkpad", True),
+        ("ThinkPad, kernel names", ("thinkpad_acpi", "battery"),
+         {"charge_control_start_threshold": "40", "charge_control_end_threshold": "60"}, "thinkpad", True),
+        ("ThinkPad, end only", ("thinkpad_acpi",), {"charge_control_end_threshold": "100"}, "thinkpad", False),
+        ("thresholds of another driver", ("asus_wmi",), {"charge_control_end_threshold": "80"}, None, False),
+        ("thinkpad_acpi without thresholds", ("thinkpad_acpi",), {"charge_behaviour": "[auto]"}, None, False),
+    )
+
+    def test_charge_limit_backend_detection(self):
+        for name, modules, attributes, backend, start in self.CHARGE_LIMIT_DETECTION:
+            with self.subTest(name):
+                self.power_supplies({"BAT0": {"type": "Battery", **attributes}}, modules=modules)
+                limit = self.run_helper("charge-limit")
+                self.assertEqual((limit["backend"], limit["startSupported"]), (backend, start))
+
+    def test_charge_limit_left_to_upower_when_it_sets_percentages(self):
+        # ChargeThresholdSettingsSupported: 1 start, 2 end, 4 a firmware mode.
+        self.power_supplies({"BAT0": {"type": "Battery", "charge_stop_threshold": "80"}}, modules=("thinkpad_acpi",))
+        for mask, owned in (("4", False), ("0", False), ("2", True), ("3", True), ("7", True)):
+            with self.subTest(mask):
+                self.environment["OMAPOWERPLAN_UPOWER_THRESHOLD_SETTINGS"] = mask
+                self.assertEqual(self.run_helper("charge-limit")["upower"], owned)
+
+    def test_applied_charge_limit_is_saved_and_kept(self):
+        self.run_helper("init")
+        config = self.run_helper("set-charge-limit", "75", "60", "--backend", "thinkpad", "--battery", "BAT0")
+        saved = {"backend": "thinkpad", "battery": "BAT0", "end": 75, "start": 60}
+        self.assertEqual(config["chargeLimit"], saved)
+        self.assertEqual(json.loads(self.config.read_text())["chargeLimit"], saved)
+        # Other changes and a restart keep it.
+        self.run_helper("set-sleep", "900")
+        self.assertEqual(self.run_helper("init")["chargeLimit"], saved)
+        self.assertEqual(self.run_helper("get")["chargeLimit"], saved)
+        # Off: no limit, no start.
+        self.assertEqual(self.run_helper("set-charge-limit", "100", "0", "--backend", "thinkpad",
+                                        "--battery", "BAT0")["chargeLimit"]["end"], 100)
+
+    def test_unusable_charge_limits_are_refused_or_dropped(self):
+        self.run_helper("init")
+        for end, start, backend, battery in (("0", "0", "thinkpad", "BAT0"), ("101", "0", "thinkpad", "BAT0"),
+                                             ("80", "80", "thinkpad", "BAT0"), ("80", "90", "thinkpad", "BAT0"),
+                                             ("80", "0", "generic", "BAT0"), ("80", "0", "thinkpad", "../BAT0")):
+            with self.subTest((end, start, backend, battery)):
+                self.run_helper_expecting_failure("set-charge-limit", end, start, "--backend", backend,
+                                                  "--battery", battery)
+        self.assertNotIn("chargeLimit", json.loads(self.config.read_text()))
+        self.config.write_text(json.dumps({"chargeLimit": {"backend": "thinkpad", "battery": "BAT0",
+                                                           "end": 70, "start": 75}}), encoding="utf-8")
+        self.assertNotIn("chargeLimit", self.run_helper("init"))
 
     def test_line_power_unknown_without_chargers(self):
         self.power_supplies({"BAT0": {"type": "Battery"}})

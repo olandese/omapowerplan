@@ -9,7 +9,8 @@ set separately for **on battery** and **plugged in**, the way Windows does it.
 </p>
 
 - **Battery:** charge, time left, health, the last 24 hours and the charge
-  limit, as in Omarchy's own Power panel.
+  limit, as in Omarchy's own Power panel. On a ThinkPad it can also change
+  where charging stops and starts again.
 - **Power plan:** power profile, keyboard light, screensaver, displays off,
   lock, sleep, hibernate and lid closed, each set for on battery and for
   plugged in. When you plug in or unplug, the plan switches over at once.
@@ -46,8 +47,9 @@ Then remove the Power and Sandman widgets from the bar (Setup › Bar).
 
 Made and tested on Omarchy 4.6. Nothing else has to be installed by hand:
 what it uses comes with Omarchy (Python 3, UPower, power-profiles-daemon,
-systemd-logind, Hyprland, and polkit's `pkexec` for the one root step of
-setting up hibernation). For hibernation itself, see [below](#hibernation).
+systemd-logind, Hyprland, and polkit's `pkexec` for the two root steps: the
+hibernate delay and the charge limit). For hibernation itself, see
+[below](#hibernation).
 
 If `~/.config/omarchy/omapowerplan.json` does not exist yet, Omapowerplan starts from
 Sandman's `~/.config/omarchy/sandman.json`, so your timers carry over. Your
@@ -130,6 +132,31 @@ on the hardware:
   counts **Time to 80%** while charging, and says **Holding at 80%** once
   there. If the firmware mode behind Omarchy's switch is on, the switch stays,
   so it can be turned off.
+
+**Changing the charge limit** (ThinkPads): under Battery saver, **Stop
+charging at** and **Start again below** pick where the firmware stops
+charging and where it starts again, or **No start limit**. **Off** charges
+to 100%. Picking only chooses: **Apply…** asks for your password and writes
+the limit to the firmware. After it, or after a cancelled prompt, the panel
+reads the battery again and shows what the firmware holds, not what was
+asked. A cancelled prompt changes nothing, and the panel says so.
+
+ThinkPads keep the limit in the firmware (the embedded controller): it stays
+after a restart, and Windows and Lenovo Vantage see it too.
+
+The prompt runs a short fixed script with the system's own tools (`sh`,
+`cat`, `printf`), shown in full in the password dialog's details; nothing
+from the plugin's folder runs as root. The script checks everything itself:
+the battery's name is `BAT` and a number, the limits are whole numbers the
+driver takes (stop 1–100, start 0–99, the start below the stop), and
+`thinkpad_acpi` is loaded. It writes only that battery's two threshold files
+in `/sys/class/power_supply`, in an order the driver accepts: the start first
+when it is below the stop in force, else the stop first.
+
+Where UPower sets the percentage itself (the first case above), Omarchy's
+switch owns the limit, and the panel leaves it to the switch. Other laptops
+cannot change it from the panel yet: see
+[Adding a charge limit backend](#adding-a-charge-limit-backend).
 
 ### Power profile
 
@@ -275,7 +302,7 @@ Omarchy, Suspend from Omarchy's menu.
 - A sleep the laptop never woke from, because the battery ran out or it
   failed to resume, is noted too: the computer started fresh instead.
 
-Writing the delay is the one step that asks for the administrator password.
+Writing the delay asks for the administrator password.
 The prompt runs a short fixed script with the system's own tools (`sh`,
 `mktemp`, `printf`, `mv`, `rm`), shown in full in the password dialog's
 details; nothing from the plugin's folder runs as root. It writes the new file
@@ -306,6 +333,9 @@ what UPower does on its own: its level and action are read from
   - `ac` and `battery` hold only the settings that differ on that source. A
     value set the same on both is stored once, at the top level.
   - `lowBattery`, `criticalBattery` and `highBattery` hold the three rules.
+  - `chargeLimit` holds the charge limit applied last, once there is one.
+    It is never written to the firmware without **Apply…**, not even at
+    startup.
 - **Screensaver and Lock:** these are Omarchy's own timers. Omapowerplan writes the
   values for the source in use to `~/.config/omarchy/shell.json`, and rewrites
   them when the source changes.
@@ -381,6 +411,8 @@ omarchy-shell olandese.omapowerplan inherit sleep battery          # follow the 
 omarchy-shell olandese.omapowerplan setPowerProfile battery power-saver
 omarchy-shell olandese.omapowerplan setBatteryRule low 20 saver    # -1 or "" keeps that part
 omarchy-shell olandese.omapowerplan setBatteryRule high 80 notify  # low, critical or high
+omarchy-shell olandese.omapowerplan setChargeLimit 80 75           # stop at 80%, start below 75% (asks for the password)
+omarchy-shell olandese.omapowerplan setChargeLimit 100 0           # Off: charge to 100%
 omarchy-shell olandese.omapowerplan set hibernate low-battery default
 omarchy-shell olandese.omapowerplan applyHibernate                 # write systemd's setting (asks for the password)
 omarchy-shell olandese.omapowerplan setUpHibernation               # Omarchy's hibernation setup, in a terminal
@@ -396,6 +428,10 @@ is the last test: `state` is `pending`, `resumed`, `refused`, `failed`,
 when there are.
 
 The panel itself is `olandese.omapowerplan.panel` (`toggle`, `open`, `close`).
+
+`status` reports the charge limit as `chargeLimit`: the backend, the values
+it takes, what the battery holds now (`actual`), what was applied last
+(`stored`) and how the last **Apply…** ended (`result`).
 
 `status` also says which commands were stopped at their time limit
 (`timeLimitHits`): how many times each, and the last one, with when. Each
@@ -417,6 +453,17 @@ removes `/etc/systemd/sleep.conf.d/90-omapowerplan.conf`. Omapowerplan 0.1.0
 also installed a helper at `/usr/local/libexec/omapowerplan-configure-hibernate`;
 any later **Apply…** removes it, or delete it with `sudo rm`.
 
+A charge limit you set stays in the firmware after Omapowerplan is gone. To
+charge to 100% again, pick **Off** under Battery saver first, or afterwards:
+
+```sh
+echo 100 | sudo tee /sys/class/power_supply/BAT0/charge_stop_threshold
+echo 0 | sudo tee /sys/class/power_supply/BAT0/charge_start_threshold
+```
+
+On kernels that use the newer names, the files are
+`charge_control_end_threshold` and `charge_control_start_threshold`.
+
 ## Development
 
 ```sh
@@ -426,6 +473,35 @@ omarchy agent look plugin .
 ```
 
 The tests also run on GitHub for every push to main and every pull request.
+
+### Adding a charge limit backend
+
+The charge limit editor works through backends, one per driver, and the
+panel, the service and the IPC never look inside one. Only ThinkPads
+(`thinkpad_acpi`) have one so far. A new one takes:
+
+1. **Detection**, in `omapowerplan.py`: an entry in `CHARGE_LIMIT_BACKENDS`
+   with an id, the driver's module (as in `/sys/module`) and the battery's
+   threshold attribute names, in the order to try.
+2. **What it takes and its root script**, in `ChargeLimit.js`: an entry in
+   `backends` with the same id, the driver and attribute names again, the
+   ranges (`min` and `max`, or `values` when the driver takes only a few),
+   the presets for the lists, `persistent` (whether the hardware keeps the
+   limit across restarts) and the script. `thresholdScript()` builds one for
+   a driver with one percentage per attribute; a driver with other rules
+   needs a script of its own, with the same checks.
+3. **Tests**: a row in `backendCases` in `test/chargelimit.test.js` (the
+   attribute layouts, values to take and refuse, and which threshold to write
+   first), and rows in `CHARGE_LIMIT_DETECTION` in `test/test_helper.py`. The
+   tests check that both halves name the same driver and attributes, and run
+   the script against a scratch `/sys`.
+
+Add only drivers you have seen work on real hardware. Some take only a few
+values (some LG, Huawei and Samsung models), and a write the driver refuses
+is not safe to guess at. Where the hardware forgets the limit at a restart
+(`persistent: false`), the panel says so and offers **Apply…** again; nothing
+is written without a click. Batteries whose percentage UPower sets itself are
+left to Omarchy's switch: a backend for those would go through UPower instead.
 
 ### Releasing
 

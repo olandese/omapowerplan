@@ -172,7 +172,7 @@ function parseConfig(raw) {
   try { parsed = JSON.parse(String(raw || "{}")) }
   catch (error) { parsed = {} }
 
-  return {
+  var config = {
     screensaver: normalizedSeconds(parsed.screensaver, 150, true),
     display: normalizedSeconds(parsed.display, 0, true),
     lock: normalizedSeconds(parsed.lock, 300, true),
@@ -186,6 +186,24 @@ function parseConfig(raw) {
     criticalBattery: batteryRule(parsed.criticalBattery, "critical"),
     highBattery: batteryRule(parsed.highBattery, "high")
   }
+  // Only once a charge limit has been applied (ChargeLimit.js).
+  var limit = chargeLimitSetting(parsed.chargeLimit)
+  if (limit) config.chargeLimit = limit
+  return config
+}
+
+// The charge limit last applied, as omapowerplan.py saves it: the backend
+// and battery it was applied to, the end (100: none) and the start (0: none).
+function chargeLimitSetting(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  var end = value.end
+  var start = value.start
+  if (typeof value.backend !== "string" || !/^[a-z0-9-]+$/.test(value.backend)) return null
+  if (typeof value.battery !== "string" || !/^BAT[0-9]+$/.test(value.battery)) return null
+  if (typeof end !== "number" || Math.round(end) !== end || end < 1 || end > 100) return null
+  if (typeof start !== "number" || Math.round(start) !== start || start < 0 || start > 99) return null
+  if (start !== 0 && start >= end) return null
+  return { backend: value.backend, battery: value.battery, end: end, start: start }
 }
 
 // A source's own values; anything unusable is dropped so it follows the

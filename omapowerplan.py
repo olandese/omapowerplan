@@ -84,6 +84,21 @@ DEFAULT_BATTERY = {
     "high": {"level": 80, "action": "nothing"},
 }
 SYSTEMD_SLEEP_CONFIG = Path("/etc/systemd/sleep.conf.d/90-omapowerplan.conf")
+# Charge limit backends: the drivers whose charge limits the panel can change
+# in the firmware. The helper only detects them: the driver's module must be
+# loaded and the battery must have an end threshold, under the names given in
+# the order tried. What each accepts, and its root script, are in
+# ChargeLimit.js under the same id (test/model.test.js checks the two agree).
+# Only drivers seen working are listed; see "Adding a charge limit backend"
+# in README.md.
+CHARGE_LIMIT_BACKENDS = (
+    {
+        "id": "thinkpad",
+        "module": "thinkpad_acpi",
+        "end": ("charge_control_end_threshold", "charge_stop_threshold"),
+        "start": ("charge_control_start_threshold", "charge_start_threshold"),
+    },
+)
 
 
 class ConfigError(Exception):
@@ -401,7 +416,7 @@ def current_config() -> dict[str, int | str]:
         if "lock" in stored
         else shell_lock
     )
-    return {
+    config = {
         "screensaver": stored_screensaver,
         "display": seconds(stored.get("display"), DEFAULT_DISPLAY, allow_off=True),
         "lock": stored_lock,
@@ -415,6 +430,11 @@ def current_config() -> dict[str, int | str]:
         "criticalBattery": battery_rule(stored.get("criticalBattery"), "critical"),
         "highBattery": battery_rule(stored.get("highBattery"), "high"),
     }
+    # Only once a charge limit has been applied.
+    limit = charge_limit_setting(stored.get("chargeLimit"))
+    if limit is not None:
+        config["chargeLimit"] = limit
+    return config
 
 
 def initialize() -> dict[str, int | str]:
@@ -763,6 +783,39 @@ def set_battery_rule(kind: str, level: int | None, action: str | None) -> dict[s
             raise ConfigError(f"unknown {kind} battery action")
         rule["action"] = action
     config[key] = rule
+    atomic_write(config_path(), config)
+    return config
+
+
+def charge_limit_setting(value: Any) -> dict[str, Any] | None:
+    """The charge limit last applied, as saved: {backend, battery, end, start}.
+
+    End 100 is no limit and start 0 none; a start is below the end. The
+    backend's own ranges are checked in ChargeLimit.js and by its root script.
+    """
+    if not isinstance(value, dict):
+        return None
+    backend, battery = value.get("backend"), value.get("battery")
+    end, start = value.get("end"), value.get("start")
+    if backend not in {entry["id"] for entry in CHARGE_LIMIT_BACKENDS}:
+        return None
+    if not isinstance(battery, str) or not re.fullmatch(r"BAT[0-9]+", battery):
+        return None
+    if any(isinstance(number, bool) or not isinstance(number, int) for number in (end, start)):
+        return None
+    if not (1 <= end <= 100 and 0 <= start <= 99 and (start == 0 or start < end)):
+        return None
+    return {"backend": backend, "battery": battery, "end": end, "start": start}
+
+
+def set_charge_limit(backend: str, battery: str, end: int, start: int) -> dict[str, Any]:
+    """Save the charge limit the firmware now holds. Only the shell calls this,
+    after the root script has written it; this writes nothing as root."""
+    limit = charge_limit_setting({"backend": backend, "battery": battery, "end": end, "start": start})
+    if limit is None:
+        raise ConfigError("unusable charge limit")
+    config = current_config()
+    config["chargeLimit"] = limit
     atomic_write(config_path(), config)
     return config
 
@@ -1190,7 +1243,8 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("get")
     commands.add_parser("diagnose-hibernate")
     commands.add_parser("line-power", help="whether the kernel sees a charger")
-    commands.add_parser("charge-limit", help="the battery's charge thresholds, as the kernel reports them")
+    commands.add_parser("charge-limit", help="the battery's charge thresholds, as the kernel reports them, "
+                        "and the backend that can change them")
     commands.add_parser("upower-policy", help="when UPower acts on a critical battery, and how")
     commands.add_parser("lid-policy", help="what closing the lid does when Omapowerplan leaves it to the system")
     commands.add_parser("keyboard-light", help="the keyboard backlight and its top step")
@@ -1225,6 +1279,11 @@ def parser() -> argparse.ArgumentParser:
     rule.add_argument("kind", choices=tuple(BATTERY_ACTIONS))
     rule.add_argument("--level", type=int)
     rule.add_argument("--action")
+    limit = commands.add_parser("set-charge-limit", help="save the charge limit the firmware was set to")
+    limit.add_argument("end", type=int)
+    limit.add_argument("start", type=int)
+    limit.add_argument("--backend", required=True)
+    limit.add_argument("--battery", required=True)
     profile = commands.add_parser("set-power-profile")
     profile.add_argument("source", choices=SOURCES)
     profile.add_argument("profile", choices=POWER_PROFILES)
@@ -1287,12 +1346,57 @@ def threshold(entry: Path, names: tuple[str, ...]) -> int | None:
     return None
 
 
+def module_dir() -> Path:
+    return Path(os.environ.get("OMAPOWERPLAN_SYS_MODULE_PATH", "/sys/module"))
+
+
+def charge_limit_backend(entry: Path) -> dict[str, Any] | None:
+    """The backend that can change this battery's thresholds, or None."""
+    for backend in CHARGE_LIMIT_BACKENDS:
+        if not (module_dir() / backend["module"]).is_dir():
+            continue
+        if any((entry / name).is_file() for name in backend["end"]):
+            return backend
+    return None
+
+
+def upower_owns_thresholds(battery: str) -> bool:
+    """Whether UPower sets this battery's thresholds as percentages.
+
+    Omarchy's Battery saver switch then has UPower write them, so a second
+    writer would fight it. UPower's ChargeThresholdSettingsSupported has a bit
+    for the start (1) and the end (2); a firmware charge mode alone is 4.
+    OMAPOWERPLAN_UPOWER_THRESHOLD_SETTINGS stands in for UPower in tests.
+    """
+    raw = os.environ.get("OMAPOWERPLAN_UPOWER_THRESHOLD_SETTINGS")
+    if raw is None:
+        try:
+            completed = subprocess.run(
+                ["busctl", "get-property", "org.freedesktop.UPower",
+                 f"/org/freedesktop/UPower/devices/battery_{battery}", "org.freedesktop.UPower.Device",
+                 "ChargeThresholdSupported", "ChargeThresholdSettingsSupported"],
+                check=False, capture_output=True, text=True, timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        lines = completed.stdout.splitlines()
+        if completed.returncode != 0 or len(lines) < 2 or lines[0].strip() != "b true":
+            return False
+        raw = lines[1].strip().removeprefix("u ")
+    return raw.isdigit() and int(raw) & 3 != 0
+
+
 def charge_limit() -> dict[str, Any]:
     """The battery's charge thresholds as the kernel reports them.
 
     UPower (and so Omarchy) cannot always tell: on a ThinkPad whose driver
     only has the older attribute names it sees just an on/off firmware mode,
     though the firmware holds a percentage. 0 and 100 mean no limit.
+
+    end and start are the limit to show (None for none); actual holds the
+    thresholds as they are (end 100 and start 0 for none), for changing them.
+    backend names the one that can (ChargeLimit.js), startSupported whether
+    the battery has a start threshold, and upower whether UPower manages them.
     """
     try:
         entries = sorted(power_supply_dir().iterdir())
@@ -1306,12 +1410,18 @@ def charge_limit() -> dict[str, Any]:
             continue
         start = threshold(entry, ("charge_control_start_threshold", "charge_start_threshold"))
         limited = 0 < end < 100
+        backend = charge_limit_backend(entry)
         return {
             "battery": entry.name,
             "end": end if limited else None,
             "start": start if limited and start is not None and 0 < start < end else None,
+            "actual": {"end": end if limited else 100, "start": start or 0},
+            "backend": backend["id"] if backend else None,
+            "startSupported": bool(backend) and any((entry / name).is_file() for name in backend["start"]),
+            "upower": bool(backend) and upower_owns_thresholds(entry.name),
         }
-    return {"battery": None, "end": None, "start": None}
+    return {"battery": None, "end": None, "start": None, "actual": None, "backend": None,
+            "startSupported": False, "upower": False}
 
 
 UPOWER_DROP_IN = re.compile(r"^[0-9][0-9]-[A-Za-z0-9_-]*\.conf$")
@@ -1896,6 +2006,8 @@ def main() -> int:
             config = {"hibernate": args.seconds}
         elif args.command == "set-battery-rule":
             config = set_battery_rule(args.kind, args.level, args.action)
+        elif args.command == "set-charge-limit":
+            config = set_charge_limit(args.backend, args.battery, args.end, args.start)
         elif args.command == "set-power-profile":
             config = set_power_profile(args.source, args.profile)
         elif args.command == "set-keyboard":
