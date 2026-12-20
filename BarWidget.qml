@@ -170,11 +170,13 @@ Panel {
   readonly property var columns: batteryPresent ? ["battery", "ac"] : ["default"]
   readonly property var planRows: {
     var rows = ["profile", "screensaver", "display", "lock", "sleep"]
+    // With the profile: a level for the source, not a timer.
+    if (keyboardMax > 0) rows.splice(1, 0, "keyboard")
     rows.push("hibernate")
     if (service && service.lidPresent) rows.push("lid")
     return rows
   }
-  readonly property var ruleKinds: batteryPresent ? ["low", "critical"] : []
+  readonly property var ruleKinds: batteryPresent ? ["low", "critical", "high"] : []
 
   // ---------- Hibernation ----------
   readonly property bool hibernateUsable: !!service && service.suspendThenHibernateAvailable
@@ -290,6 +292,28 @@ Panel {
     return []
   }
 
+  // ---------- The keyboard light ----------
+  // The keyboard backlight Omarchy's brightness keys drive, and its top step
+  // (omapowerplan.py keyboard-light). Without one the row is hidden.
+  property var keyboardLight: null
+  readonly property int keyboardMax: keyboardLight ? Number(keyboardLight.max) || 0 : 0
+
+  function keyboardLabel(value) {
+    var name = Model.keyboardStepName(value, root.keyboardMax)
+    if (name === "off") return tr("omapowerplan.off")
+    if (name !== "") return tr("omapowerplan.keyboard." + name)
+    return Commons.I18n.formatNumber(Number(value)) + "%"
+  }
+
+  // Unchanged, then the keyboard's own steps, or a few percentages.
+  function keyboardOptions(column) {
+    var values = [Model.keyboardUnchanged].concat(Model.keyboardChoices(root.keyboardMax).map(String))
+    // A level set from the command line stays selectable.
+    var current = cellValue("keyboard", column)
+    if (values.indexOf(current) < 0) values.push(current)
+    return values.map(function(value) { return { value: value, label: keyboardLabel(value) } })
+  }
+
   // ---------- The lid, when left to the system ----------
   // logind's lid settings and Omarchy's lock on close (omapowerplan.py lid-policy).
   property var lidPolicy: null
@@ -309,7 +333,7 @@ Panel {
     : (dockedLidAction === "sleep" ? tr("omapowerplan.lid.dockedSleep")
     : (dockedLidAction === "hibernate" ? tr("omapowerplan.lid.dockedHibernate") : ""))
 
-  // ---------- Below the low-battery rules ----------
+  // ---------- Below the battery rules ----------
   // When UPower acts on its own (omapowerplan.py upower-policy), read on open.
   property var upowerPolicy: null
 
@@ -342,6 +366,10 @@ Panel {
     var name = actions[String(policy.action || "").toLowerCase()] || "unknown"
     return tr("omapowerplan.rules.upower." + name).arg(when)
   }
+  // Battery saver already spares the battery: say so under the high rule. The
+  // limit in force is the one the charge bar marks.
+  readonly property string highRuleNote: PowerModel.highRuleNote(Math.round(root.limitTickFraction * 100),
+    root.limitKind === "firmware" && root.activeChargeLimit === "on", root.tr, Commons.I18n.formatNumber)
 
   // ---------- The lock screen's own display-off ----------
   // How long after locking the lock screen turns the displays off (seconds),
@@ -367,6 +395,7 @@ Panel {
 
   function cellValue(key, column) {
     if (key === "profile") return service ? service.profileFor(profileSource(column)) : ""
+    if (key === "keyboard") return Model.keyboardChoice(Model.effectiveConfig(config, column).keyboard, keyboardMax)
     if (followsBattery(key, column)) return "default"
     var value = Model.effectiveConfig(config, column)[key]
     // Displays off past the lock screen's own blank changes nothing: say so.
@@ -409,6 +438,7 @@ Panel {
         options.push({ value: names[p], label: PowerModel.profileLabel(names[p], root.tr) })
       return options
     }
+    if (key === "keyboard") return keyboardOptions(column)
     if (key === "hibernate" && column === "ac")
       options.push({ value: "default", label: tr("omapowerplan.likeOnBattery").arg(valueLabel(key, cellValue(key, "battery"))) })
     if (key === "lid") {
@@ -478,6 +508,7 @@ Panel {
       return
     }
     if (key === "profile") service.setPowerProfile(profileSource(column), value)
+    else if (key === "keyboard") service.setKeyboard(value, column)
     else if (value === "default") service.inherit(key, column)
     else if (key === "lid") service.setLid(value, column)
     else if (key === "hibernate") service.setHibernate(value, column)
@@ -489,7 +520,7 @@ Panel {
     var options = []
     if (part === "level") {
       var levels = Model.batteryLevelPresets[kind]
-      var current = config[kind === "low" ? "lowBattery" : "criticalBattery"].level
+      var current = config[kind + "Battery"].level
       if (levels.indexOf(current) < 0) levels = levels.concat([current]).sort(function(a, b) { return a - b })
       for (var i = 0; i < levels.length; i++)
         options.push({ value: String(levels[i]), label: Commons.I18n.formatNumber(levels[i]) + "%" })
@@ -504,7 +535,7 @@ Panel {
   }
 
   function ruleValue(kind, part) {
-    var rule = config[kind === "low" ? "lowBattery" : "criticalBattery"]
+    var rule = config[kind + "Battery"]
     return part === "level" ? String(rule.level) : rule.action
   }
 
@@ -532,7 +563,11 @@ Panel {
   // A problem stays in sight on a folded section's header.
   readonly property string planError: service ? (service.lastError || service.profileError) : ""
   readonly property string planWarning: planError !== "" ? planError : sleepConfigNote
-  readonly property string lowSummary: ruleKinds.map(function(kind) {
+  // A high rule that does nothing is left out: "80%: Do nothing" beside the
+  // low levels would read as one of them.
+  readonly property string lowSummary: ruleKinds.filter(function(kind) {
+    return kind !== "high" || ruleValue(kind, "action") !== "nothing"
+  }).map(function(kind) {
     return tr("omapowerplan.rules.summaryItem")
       .arg(Commons.I18n.formatNumber(Number(ruleValue(kind, "level"))) + "%")
       .arg(batteryActionLabel(ruleValue(kind, "action")))
@@ -830,6 +865,7 @@ Panel {
     if (!lockStatusProc.running) lockStatusProc.running = true
     if (batteryPresent && !upowerPolicyProc.running) upowerPolicyProc.running = true
     if (planRows.indexOf("lid") >= 0 && !lidPolicyProc.running) lidPolicyProc.running = true
+    if (!keyboardLightProc.running) keyboardLightProc.running = true
     cursorActive = false
     focusRow = ""
     focusCol = 0
@@ -859,6 +895,19 @@ Panel {
         try { root.lidPolicy = JSON.parse(String(text)) || null } catch (error) { root.lidPolicy = null }
       }
     }
+  }
+
+  // Read at start too, so the row is there the first time the plan opens.
+  Process {
+    id: keyboardLightProc
+    command: ["python3", root.helperPath, "keyboard-light"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try { root.keyboardLight = JSON.parse(String(text)) || null } catch (error) { root.keyboardLight = null }
+      }
+    }
+    Component.onCompleted: running = true
   }
 
   Process {
@@ -1995,7 +2044,7 @@ Panel {
             }
           }
 
-          // ---------- When the battery runs low ----------
+          // ---------- Battery rules: running low, and charged up ----------
           PanelSeparator {
             visible: root.batteryPresent
             foreground: root.bar.foreground
@@ -2087,6 +2136,7 @@ Panel {
             Repeater {
               model: [
                 { text: root.tr("omapowerplan.rules.once"), warn: false },
+                { text: root.highRuleNote, warn: false },
                 { text: root.sleepCoverText, warn: !root.sleepHibernates },
                 { text: root.lowRuleUsesSaver ? root.tr("omapowerplan.rules.saverEnds") : "", warn: false },
                 { text: root.upowerText, warn: false }

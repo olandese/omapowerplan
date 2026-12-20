@@ -12,11 +12,11 @@ vm.runInContext(source, model);
 test("parseConfig normalizes persisted values", () => {
   assert.deepEqual(
     JSON.parse(JSON.stringify(model.parseConfig('{"screensaver":600,"display":120,"lock":900,"sleep":3600}'))),
-    { screensaver: 600, display: 120, lock: 900, sleep: 3600, hibernate: 0, lid: "system", ac: {}, battery: {}, lowBattery: { level: 20, action: "nothing" }, criticalBattery: { level: 5, action: "nothing" } }
+    { screensaver: 600, display: 120, lock: 900, sleep: 3600, hibernate: 0, lid: "system", keyboard: "unchanged", ac: {}, battery: {}, lowBattery: { level: 20, action: "nothing" }, criticalBattery: { level: 5, action: "nothing" }, highBattery: { level: 80, action: "nothing" } }
   );
   assert.deepEqual(
     JSON.parse(JSON.stringify(model.parseConfig("broken"))),
-    { screensaver: 150, display: 0, lock: 300, sleep: 0, hibernate: 0, lid: "system", ac: {}, battery: {}, lowBattery: { level: 20, action: "nothing" }, criticalBattery: { level: 5, action: "nothing" } }
+    { screensaver: 150, display: 0, lock: 300, sleep: 0, hibernate: 0, lid: "system", keyboard: "unchanged", ac: {}, battery: {}, lowBattery: { level: 20, action: "nothing" }, criticalBattery: { level: 5, action: "nothing" }, highBattery: { level: 80, action: "nothing" } }
   );
 });
 
@@ -112,6 +112,61 @@ test("parseConfig keeps usable per-source overrides only", () => {
   assert.deepEqual({ ...config.ac }, {});
 });
 
+test("the keyboard light is unchanged unless a source sets a level", () => {
+  const config = model.parseConfig(JSON.stringify({
+    keyboard: 50,
+    battery: { keyboard: 0 },
+    ac: { keyboard: "unchanged" }
+  }));
+  assert.equal(model.effectiveConfig(config, "battery").keyboard, 0);
+  assert.equal(model.effectiveConfig(config, "ac").keyboard, "unchanged");
+  assert.equal(model.effectiveConfig(config, "default").keyboard, 50);
+  // An old file, or a level that cannot be used, leaves the light alone.
+  assert.equal(model.parseConfig("{}").keyboard, "unchanged");
+  assert.equal(model.parseConfig('{"keyboard":101}').keyboard, "unchanged");
+  assert.equal(model.parseConfig('{"keyboard":"bright"}').keyboard, "unchanged");
+  assert.deepEqual({ ...model.parseConfig('{"battery":{"keyboard":12.5}}').battery }, {});
+});
+
+test("requestedKeyboard takes unchanged, off or a whole percent", () => {
+  assert.equal(model.requestedKeyboard("unchanged"), "unchanged");
+  assert.equal(model.requestedKeyboard("off"), 0);
+  assert.equal(model.requestedKeyboard("0"), 0);
+  assert.equal(model.requestedKeyboard(50), 50);
+  assert.equal(model.requestedKeyboard("100"), 100);
+  assert.equal(model.requestedKeyboard("101"), -1);
+  assert.equal(model.requestedKeyboard("-5"), -1);
+  assert.equal(model.requestedKeyboard("50%"), -1);
+  assert.equal(model.requestedKeyboard(""), -1);
+});
+
+test("a keyboard with few steps offers them by name", () => {
+  // tpacpi::kbd_backlight: 0, 1 and 2.
+  assert.deepEqual([...model.keyboardChoices(2)], [0, 50, 100]);
+  assert.deepEqual([...model.keyboardChoices(2)].map((p) => model.keyboardStepName(p, 2)), ["off", "low", "high"]);
+  assert.deepEqual([...model.keyboardChoices(3)].map((p) => model.keyboardStepName(p, 3)), ["off", "low", "medium", "high"]);
+  assert.deepEqual([...model.keyboardChoices(1)].map((p) => model.keyboardStepName(p, 1)), ["off", "on"]);
+  assert.equal(model.keyboardStepName("unchanged", 2), "unchanged");
+  // Each choice lands on its own step, and never a low level on off.
+  assert.deepEqual([0, 33, 67, 100].map((p) => model.keyboardLevel(p, 3)), [0, 1, 2, 3]);
+  assert.equal(model.keyboardLevel(1, 2), 1);
+  assert.equal(model.keyboardLevel(25, 2), 1);
+  // A level set elsewhere shows as the step it lands on.
+  assert.equal(model.keyboardChoice(25, 2), "50");
+  assert.equal(model.keyboardChoice(100, 2), "100");
+  assert.equal(model.keyboardChoice("unchanged", 2), "unchanged");
+});
+
+test("a keyboard with many steps offers percentages", () => {
+  assert.deepEqual([...model.keyboardChoices(255)], [0, 25, 50, 75, 100]);
+  assert.equal(model.keyboardStepName(50, 255), "");
+  assert.equal(model.keyboardStepName(0, 255), "off");
+  assert.equal(model.keyboardChoice(30, 255), "30");
+  assert.equal(model.keyboardLevel(50, 255), 128);
+  assert.equal(model.keyboardLevel(100, 255), 255);
+  assert.deepEqual([...model.keyboardChoices(0)], []);
+});
+
 test("effectiveConfig puts a source's own values over the defaults", () => {
   const config = model.parseConfig(JSON.stringify({ screensaver: 120, sleep: 0, battery: { sleep: 900, hibernate: 0 } }));
   const battery = model.effectiveConfig(config, "battery");
@@ -126,6 +181,8 @@ test("batteryRule falls back field by field", () => {
   assert.deepEqual({ ...model.batteryRule({ level: 99, action: "saver" }, "low") }, { level: 20, action: "saver" });
   assert.deepEqual({ ...model.batteryRule({ level: 2, action: "poweroff" }, "critical") }, { level: 5, action: "poweroff" });
   assert.deepEqual({ ...model.batteryRule("x", "critical") }, { level: 5, action: "nothing" });
+  assert.deepEqual({ ...model.batteryRule({ level: 50, action: "saver" }, "high") }, { level: 80, action: "nothing" });
+  assert.deepEqual({ ...model.batteryRule({ level: 100, action: "notify" }, "high") }, { level: 100, action: "notify" });
 });
 
 test("batteryStep fires the low action once per discharge", () => {
@@ -149,6 +206,37 @@ test("batteryStep acts on a critical battery only when the level is crossed", ()
   assert.equal(step.criticalFired, true);
   step = model.batteryStep({ onBattery: true, percentage: 5, previous: 6, low, critical });
   assert.equal(step.runCritical, true);
+});
+
+test("batteryStep fires the high action once per charge, when the level is crossed going up", () => {
+  const high = { level: 80, action: "notify" };
+  let step = model.batteryStep({ onBattery: false, percentage: 79, previousPlugged: -1, high });
+  assert.equal(step.runHigh, false);
+  step = model.batteryStep({ onBattery: false, percentage: 80, previousPlugged: 79, high, highFired: step.highFired });
+  assert.equal(step.runHigh, true);
+  // Once per charge, even when the level wavers.
+  step = model.batteryStep({ onBattery: false, percentage: 79, previousPlugged: 80, high, highFired: step.highFired });
+  step = model.batteryStep({ onBattery: false, percentage: 81, previousPlugged: 79, high, highFired: step.highFired });
+  assert.equal(step.runHigh, false);
+  // Unplugging re-arms it.
+  step = model.batteryStep({ onBattery: true, percentage: 81, previous: -1, high, highFired: step.highFired });
+  assert.equal(step.highFired, false);
+  step = model.batteryStep({ onBattery: false, percentage: 79, previousPlugged: -1, high, highFired: step.highFired });
+  step = model.batteryStep({ onBattery: false, percentage: 80, previousPlugged: 79, high, highFired: step.highFired });
+  assert.equal(step.runHigh, true);
+});
+
+test("batteryStep says nothing when plugged in already past the high level", () => {
+  const high = { level: 80, action: "notify" };
+  let step = model.batteryStep({ onBattery: false, percentage: 85, previousPlugged: -1, high });
+  assert.deepEqual([step.runHigh, step.highFired], [false, true]);
+  step = model.batteryStep({ onBattery: false, percentage: 86, previousPlugged: 85, high, highFired: step.highFired });
+  assert.equal(step.runHigh, false);
+  // Doing nothing, it never fires, and the low rules keep their state.
+  step = model.batteryStep({ onBattery: false, percentage: 80, previousPlugged: 79, high: { level: 80, action: "nothing" } });
+  assert.deepEqual([step.runHigh, step.highFired, step.lowFired], [false, false, false]);
+  step = model.batteryStep({ onBattery: true, percentage: 20, previous: 21, low: { level: 20, action: "notify" }, high });
+  assert.deepEqual([step.runLow, step.runHigh], [true, false]);
 });
 
 test("batteryStep does nothing without a battery reading", () => {
@@ -433,4 +521,11 @@ test("a percentage limit's start shows only when it is below the end", () => {
   assert.equal(powerModel.chargeLimitStart({ limit_mode: "threshold", limit_end: "80", limit_start: "80" }), 0);
   // A firmware mode has no percentages at all.
   assert.equal(powerModel.chargeLimitStart({ limit_mode: "firmware", limit_end: "80", limit_start: "75" }), 0);
+});
+
+test("the high rule says when Battery saver already spares the battery", () => {
+  assert.equal(powerModel.highRuleNote(80, false, tr), "Battery saver already stops charging at 80%, so there's no need to unplug.");
+  assert.equal(powerModel.highRuleNote(0, true, tr), "Battery saver's charge mode is on, so the firmware already spares the battery.");
+  assert.equal(powerModel.highRuleNote(0, false, tr), "");
+  assert.equal(powerModel.highRuleNote(100, false, tr), "");
 });

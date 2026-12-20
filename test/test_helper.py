@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import subprocess
@@ -10,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_RULES = {
     "lowBattery": {"level": 20, "action": "nothing"},
     "criticalBattery": {"level": 5, "action": "nothing"},
+    "highBattery": {"level": 80, "action": "nothing"},
 }
 HELPER = ROOT / "omapowerplan.py"
 
@@ -58,6 +60,15 @@ class OmapowerplanHelperTest(unittest.TestCase):
             json.dumps({"version": 1, "idle": {"screensaver": 150, "lock": 300}, "unrelated": True}),
             encoding="utf-8",
         )
+        # The keyboard light: no LED unless a test adds one, and a brightnessctl
+        # that only notes what it was asked, so no test reaches the real keyboard.
+        self.leds = base / "leds"
+        self.runtime = base / "run"
+        self.runtime.mkdir()
+        self.brightnessctl_log = base / "brightnessctl.log"
+        fake_brightnessctl = base / "brightnessctl"
+        fake_brightnessctl.write_text(f'#!/bin/sh\necho "$*" >> "{self.brightnessctl_log}"\n', encoding="utf-8")
+        fake_brightnessctl.chmod(0o755)
         self.environment = {
             **os.environ,
             "OMARCHY_SHELL_CONFIG_PATH": str(self.shell),
@@ -78,6 +89,9 @@ class OmapowerplanHelperTest(unittest.TestCase):
             "OMAPOWERPLAN_ON_BATTERY": "0",
             "OMAPOWERPLAN_LEGACY_CONFIG_PATH": str(base / "sandman.json"),
             "OMARCHY_POWERPROFILES_STATE_DIR": str(base / "powerprofiles"),
+            "OMAPOWERPLAN_LEDS_PATH": str(self.leds),
+            "OMAPOWERPLAN_BRIGHTNESSCTL": str(fake_brightnessctl),
+            "XDG_RUNTIME_DIR": str(self.runtime),
         }
 
     def tearDown(self):
@@ -105,7 +119,7 @@ class OmapowerplanHelperTest(unittest.TestCase):
         return completed
 
     def test_init_inherits_omarchy_idle_settings_and_disables_sleep(self):
-        expected = {"screensaver": 150, "display": 0, "lock": 300, "sleep": 0, "hibernate": 0, "lid": "system", "ac": {}, "battery": {}, **DEFAULT_RULES}
+        expected = {"screensaver": 150, "display": 0, "lock": 300, "sleep": 0, "hibernate": 0, "lid": "system", "keyboard": "unchanged", "ac": {}, "battery": {}, **DEFAULT_RULES}
         self.assertEqual(self.run_helper("init"), expected)
         self.assertEqual(json.loads(self.config.read_text()), expected)
 
@@ -115,7 +129,7 @@ class OmapowerplanHelperTest(unittest.TestCase):
             encoding="utf-8",
         )
 
-        expected = {"screensaver": 150, "display": 0, "lock": 300, "sleep": 3600, "hibernate": 0, "lid": "system", "ac": {}, "battery": {}, **DEFAULT_RULES}
+        expected = {"screensaver": 150, "display": 0, "lock": 300, "sleep": 3600, "hibernate": 0, "lid": "system", "keyboard": "unchanged", "ac": {}, "battery": {}, **DEFAULT_RULES}
         self.assertEqual(self.run_helper("init"), expected)
         self.assertEqual(json.loads(self.config.read_text()), expected)
 
@@ -123,7 +137,7 @@ class OmapowerplanHelperTest(unittest.TestCase):
         self.run_helper("init")
         self.assertEqual(
             self.run_helper("set-screensaver", "600"),
-            {"screensaver": 600, "display": 0, "lock": 300, "sleep": 0, "hibernate": 0, "lid": "system", "ac": {}, "battery": {}, **DEFAULT_RULES},
+            {"screensaver": 600, "display": 0, "lock": 300, "sleep": 0, "hibernate": 0, "lid": "system", "keyboard": "unchanged", "ac": {}, "battery": {}, **DEFAULT_RULES},
         )
         shell = json.loads(self.shell.read_text())
         self.assertEqual(shell["idle"], {"screensaver": 600, "lock": 300})
@@ -161,7 +175,7 @@ class OmapowerplanHelperTest(unittest.TestCase):
         self.run_helper("init")
         self.assertEqual(
             self.run_helper("set-lock", "900"),
-            {"screensaver": 150, "display": 0, "lock": 900, "sleep": 0, "hibernate": 0, "lid": "system", "ac": {}, "battery": {}, **DEFAULT_RULES},
+            {"screensaver": 150, "display": 0, "lock": 900, "sleep": 0, "hibernate": 0, "lid": "system", "keyboard": "unchanged", "ac": {}, "battery": {}, **DEFAULT_RULES},
         )
         shell = json.loads(self.shell.read_text())
         self.assertEqual(shell["idle"], {"screensaver": 150, "lock": 900})
@@ -171,7 +185,7 @@ class OmapowerplanHelperTest(unittest.TestCase):
         self.run_helper("set-lock", "0")
         self.assertEqual(
             self.run_helper("set-screensaver", "0"),
-            {"screensaver": 0, "display": 0, "lock": 0, "sleep": 0, "hibernate": 0, "lid": "system", "ac": {}, "battery": {}, **DEFAULT_RULES},
+            {"screensaver": 0, "display": 0, "lock": 0, "sleep": 0, "hibernate": 0, "lid": "system", "keyboard": "unchanged", "ac": {}, "battery": {}, **DEFAULT_RULES},
         )
         shell = json.loads(self.shell.read_text())
         self.assertEqual(
@@ -184,7 +198,7 @@ class OmapowerplanHelperTest(unittest.TestCase):
         before = self.shell.read_text()
         self.assertEqual(
             self.run_helper("set-sleep", "3600"),
-            {"screensaver": 150, "display": 0, "lock": 300, "sleep": 3600, "hibernate": 0, "lid": "system", "ac": {}, "battery": {}, **DEFAULT_RULES},
+            {"screensaver": 150, "display": 0, "lock": 300, "sleep": 3600, "hibernate": 0, "lid": "system", "keyboard": "unchanged", "ac": {}, "battery": {}, **DEFAULT_RULES},
         )
         self.assertEqual(self.shell.read_text(), before)
 
@@ -376,7 +390,7 @@ class OmapowerplanHelperTest(unittest.TestCase):
         before = self.shell.read_text()
         self.assertEqual(
             self.run_helper("set-hibernate", "7200"),
-            {"screensaver": 150, "display": 0, "lock": 300, "sleep": 0, "hibernate": 7200, "lid": "system", "ac": {}, "battery": {}, **DEFAULT_RULES},
+            {"screensaver": 150, "display": 0, "lock": 300, "sleep": 0, "hibernate": 7200, "lid": "system", "keyboard": "unchanged", "ac": {}, "battery": {}, **DEFAULT_RULES},
         )
         self.assertEqual(self.shell.read_text(), before)
 
@@ -390,7 +404,7 @@ class OmapowerplanHelperTest(unittest.TestCase):
         before = self.shell.read_text()
         self.assertEqual(
             self.run_helper("set-display", "300"),
-            {"screensaver": 150, "display": 300, "lock": 300, "sleep": 0, "hibernate": 0, "lid": "system", "ac": {}, "battery": {}, **DEFAULT_RULES},
+            {"screensaver": 150, "display": 300, "lock": 300, "sleep": 0, "hibernate": 0, "lid": "system", "keyboard": "unchanged", "ac": {}, "battery": {}, **DEFAULT_RULES},
         )
         self.assertEqual(self.shell.read_text(), before)
 
@@ -399,7 +413,7 @@ class OmapowerplanHelperTest(unittest.TestCase):
         before = self.shell.read_text()
         self.assertEqual(
             self.run_helper("set-lid", "display"),
-            {"screensaver": 150, "display": 0, "lock": 300, "sleep": 0, "hibernate": 0, "lid": "display", "ac": {}, "battery": {}, **DEFAULT_RULES},
+            {"screensaver": 150, "display": 0, "lock": 300, "sleep": 0, "hibernate": 0, "lid": "display", "keyboard": "unchanged", "ac": {}, "battery": {}, **DEFAULT_RULES},
         )
         self.assertEqual(self.shell.read_text(), before)
         bindings = self.hypr_bindings.read_text(encoding="utf-8")
@@ -507,14 +521,14 @@ class OmapowerplanHelperTest(unittest.TestCase):
         self.shell.unlink()
         self.assertEqual(
             self.run_helper("init"),
-            {"screensaver": 150, "display": 0, "lock": 300, "sleep": 0, "hibernate": 0, "lid": "system", "ac": {}, "battery": {}, **DEFAULT_RULES},
+            {"screensaver": 150, "display": 0, "lock": 300, "sleep": 0, "hibernate": 0, "lid": "system", "keyboard": "unchanged", "ac": {}, "battery": {}, **DEFAULT_RULES},
         )
 
     def test_damaged_omapowerplan_config_is_rebuilt_from_shell(self):
         self.config.write_text("{not json", encoding="utf-8")
         self.assertEqual(
             self.run_helper("init"),
-            {"screensaver": 150, "display": 0, "lock": 300, "sleep": 0, "hibernate": 0, "lid": "system", "ac": {}, "battery": {}, **DEFAULT_RULES},
+            {"screensaver": 150, "display": 0, "lock": 300, "sleep": 0, "hibernate": 0, "lid": "system", "keyboard": "unchanged", "ac": {}, "battery": {}, **DEFAULT_RULES},
         )
 
 
@@ -579,6 +593,100 @@ class OmapowerplanHelperTest(unittest.TestCase):
         self.run_helper("set-lid", "sleep", "--source", "battery", "--current", "ac")
         config = self.run_helper("set-lid", "system", "--source", "battery", "--current", "ac")
         self.assertEqual(config["battery"], {})
+
+    # Keyboard light ---------------------------------------------------------
+
+    def keyboard(self, name="tpacpi::kbd_backlight", top=2):
+        led = self.leds / name
+        led.mkdir(parents=True)
+        (led / "max_brightness").write_text(f"{top}\n", encoding="utf-8")
+        (led / "brightness").write_text("1\n", encoding="utf-8")
+        return name
+
+    def brightnessctl_calls(self):
+        if not self.brightnessctl_log.exists():
+            return []
+        return self.brightnessctl_log.read_text(encoding="utf-8").splitlines()
+
+    def test_keyboard_light_is_unchanged_by_default(self):
+        self.keyboard()
+        self.assertEqual(self.run_helper("init")["keyboard"], "unchanged")
+        self.run_helper("apply", "--current", "battery")
+        self.assertEqual(self.brightnessctl_calls(), [])
+
+    def test_keyboard_light_is_stored_per_source_and_once_when_shared(self):
+        self.run_helper("init")
+        config = self.run_helper("set-keyboard", "0", "--source", "battery", "--current", "ac")
+        self.assertEqual((config["keyboard"], config["battery"]), ("unchanged", {"keyboard": 0}))
+        config = self.run_helper("set-keyboard", "off", "--source", "ac", "--current", "ac")
+        self.assertEqual((config["keyboard"], config["ac"], config["battery"]), (0, {}, {}))
+        config = self.run_helper("set-keyboard", "unchanged", "--source", "ac", "--current", "ac")
+        self.assertEqual(config["ac"], {"keyboard": "unchanged"})
+        config = self.run_helper("inherit", "keyboard", "--source", "ac", "--current", "ac")
+        self.assertEqual(config["ac"], {})
+
+    def test_unusable_keyboard_levels_are_refused_or_dropped(self):
+        self.run_helper("init")
+        self.run_helper_expecting_failure("set-keyboard", "101", "--source", "battery")
+        self.run_helper_expecting_failure("set-keyboard", "bright", "--source", "battery")
+        self.config.write_text(json.dumps({"keyboard": "dim", "battery": {"keyboard": 50.5}, "ac": {"keyboard": 30}}),
+                               encoding="utf-8")
+        config = self.run_helper("get")
+        self.assertEqual((config["keyboard"], config["battery"], config["ac"]), ("unchanged", {}, {"keyboard": 30}))
+
+    def test_keyboard_light_reports_the_first_backlight(self):
+        self.assertEqual(self.run_helper("keyboard-light"), {"device": None, "max": 0})
+        self.keyboard("tpacpi::kbd_backlight", 2)
+        (self.leds / "input3::capslock").mkdir()
+        self.assertEqual(self.run_helper("keyboard-light"), {"device": "tpacpi::kbd_backlight", "max": 2})
+
+    def test_keyboard_light_follows_the_power_source(self):
+        device = self.keyboard(top=2)
+        self.run_helper("init")
+        self.run_helper("set-keyboard", "0", "--source", "battery", "--current", "ac")
+        self.run_helper("set-keyboard", "100", "--source", "ac", "--current", "battery")
+        self.assertEqual(self.brightnessctl_calls(), [])
+        self.run_helper("apply", "--current", "battery")
+        self.run_helper("apply", "--current", "ac")
+        self.assertEqual(self.brightnessctl_calls(), [f"-d {device} set 0", f"-d {device} set 2"])
+
+    def test_keyboard_light_set_for_the_source_in_use_applies_at_once(self):
+        device = self.keyboard(top=2)
+        self.run_helper("init")
+        # Low on a two-step keyboard, picked again after the keys changed it.
+        self.run_helper("set-keyboard", "50", "--source", "battery", "--current", "battery")
+        self.run_helper("set-keyboard", "50", "--source", "battery", "--current", "battery")
+        # The default applies where the source in use has no level of its own.
+        self.run_helper("set-keyboard", "25", "--current", "ac")
+        self.run_helper("set-keyboard", "100", "--current", "battery")
+        self.assertEqual(self.brightnessctl_calls(), [f"-d {device} set 1"] * 3)
+        # Following the default again, the source in use takes it at once.
+        self.run_helper("inherit", "keyboard", "--source", "battery", "--current", "battery")
+        self.assertEqual(self.brightnessctl_calls()[3:], [f"-d {device} set 2"])
+
+    def test_keyboard_light_under_the_blanked_lock_is_left_for_the_wake(self):
+        device = self.keyboard(top=2)
+        self.run_helper("init")
+        self.run_helper("set-keyboard", "100", "--source", "ac", "--current", "battery")
+        # omarchy-brightness-keyboard off saved the level to bring back on wake.
+        saved = self.runtime / f"omarchy-brightness-keyboard-{device}"
+        saved.write_text("1\n", encoding="utf-8")
+        self.run_helper("apply", "--current", "ac")
+        self.assertEqual(self.brightnessctl_calls(), [])
+        self.assertEqual(saved.read_text(encoding="utf-8"), "2\n")
+        # Restored and removed by the wake: the next change sets the light itself.
+        saved.unlink()
+        self.run_helper("set-keyboard", "0", "--source", "ac", "--current", "ac")
+        self.assertEqual(self.brightnessctl_calls(), [f"-d {device} set 0"])
+
+    def test_keyboard_light_waits_for_omarchys_lock_and_then_gives_up(self):
+        device = self.keyboard(top=2)
+        self.run_helper("init")
+        self.run_helper("set-keyboard", "0", "--source", "battery", "--current", "ac")
+        with open(self.runtime / f"omarchy-brightness-keyboard-{device}.lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.run_helper("apply", "--current", "battery")
+        self.assertEqual(self.brightnessctl_calls(), [])
 
     def upower_conf(self, main, **drop_ins):
         base = Path(self.temporary.name) / "upower"
@@ -688,6 +796,14 @@ class OmapowerplanHelperTest(unittest.TestCase):
         self.assertEqual(config["lowBattery"], {"level": 25, "action": "saver"})
         config = self.run_helper("set-battery-rule", "critical", "--action", "hibernate")
         self.assertEqual(config["criticalBattery"], {"level": 5, "action": "hibernate"})
+
+    def test_high_battery_rule_is_stored(self):
+        self.run_helper("init")
+        config = self.run_helper("set-battery-rule", "high", "--level", "90", "--action", "notify")
+        self.assertEqual(config["highBattery"], {"level": 90, "action": "notify"})
+        self.assertEqual(config["lowBattery"], DEFAULT_RULES["lowBattery"])
+        self.run_helper_expecting_failure("set-battery-rule", "high", "--level", "50")
+        self.run_helper_expecting_failure("set-battery-rule", "high", "--action", "saver")
 
     def test_critical_level_stays_above_upowers_own_action(self):
         self.run_helper("init")

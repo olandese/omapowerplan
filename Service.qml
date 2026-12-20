@@ -10,7 +10,7 @@ import "bridge" as OmapowerplanBridge
 // Omapowerplan's engine. The idle cycle (screensaver grace, displays off, sleep,
 // Stay Awake, the lock probe) is Sandman's by Pierre Berube (MIT, see
 // THIRD_PARTY_NOTICES.md). Omapowerplan adds the per-power-source plan, a power
-// profile per source and the low and critical battery rules.
+// profile per source and the battery rules.
 Item {
   id: root
 
@@ -135,11 +135,14 @@ Item {
   }
   property string profileError: ""
 
-  // ---------- Low and critical battery ----------
+  // ---------- Battery rules: low, critical and high ----------
   readonly property int batteryPercent: batteryPresent ? Math.round(UPower.displayDevice.percentage * 100) : -1
   property int lastBatteryPercent: -1
   property bool lowFired: false
   property bool criticalFired: false
+  // The reading before while plugged in, for the high rule (-1 on battery).
+  property int lastPluggedPercent: -1
+  property bool highFired: false
 
   function profileFor(source) {
     var stored = source === "battery" ? storedBatteryProfile : storedAcProfile
@@ -192,21 +195,28 @@ Item {
       lowFired: root.lowFired,
       criticalFired: root.criticalFired,
       low: root.configState.lowBattery,
-      critical: root.configState.criticalBattery
+      critical: root.configState.criticalBattery,
+      previousPlugged: root.lastPluggedPercent,
+      highFired: root.highFired,
+      high: root.configState.highBattery
     })
     root.lowFired = step.lowFired
     root.criticalFired = step.criticalFired
+    root.highFired = step.highFired
     root.lastBatteryPercent = root.onBattery ? root.batteryPercent : -1
+    root.lastPluggedPercent = root.onBattery ? -1 : root.batteryPercent
     if (step.runLow) runBatteryAction("low", root.configState.lowBattery.action)
     if (step.runCritical) runBatteryAction("critical", root.configState.criticalBattery.action)
+    if (step.runHigh) runBatteryAction("high", root.configState.highBattery.action)
   }
 
   function runBatteryAction(kind, action) {
     var level = String(root.batteryPercent) + "%"
     var steps = []
-    var notify = function(headline, description) {
-      steps.push(["omarchy-notification-send", "--app-name", "Omapowerplan", "-g", "󰂃",
-        "-u", "critical", headline, description])
+    // A reminder to unplug is not urgent; the warnings are.
+    var notify = function(headline, description, urgency, glyph) {
+      steps.push(["omarchy-notification-send", "--app-name", "Omapowerplan", "-g", glyph || "󰂃",
+        "-u", urgency || "critical", headline, description])
     }
     if (kind === "low") {
       if (action === "saver" || action === "saver-notify") {
@@ -215,6 +225,8 @@ Item {
       }
       if (action === "notify") notify("Battery low", level + " left")
       if (action === "saver-notify") notify("Battery low", level + " left. Switched to Power saver.")
+    } else if (kind === "high") {
+      if (action === "notify") notify("Battery at " + level, "Unplug the charger to spare the battery.", "normal", "󰂅")
     } else {
       if (action === "notify") notify("Battery critical", level + " left. Plug in now.")
       if (action === "sleep") {
@@ -387,15 +399,26 @@ Item {
     return runHelper(["set-lid", value].concat(sourceArguments(source)))
   }
 
+  // value: "unchanged", "off" or a percent. The helper sets the light when
+  // the change is to the source in use, and on each plug or unplug ("apply").
+  function setKeyboard(value, source) {
+    var requested = Model.requestedKeyboard(value)
+    if (requested === -1) {
+      root.lastError = "Ignored an invalid keyboard light setting"
+      return false
+    }
+    return runHelper(["set-keyboard", String(requested)].concat(sourceArguments(source)))
+  }
+
   // Let a power source follow the default again.
   function inherit(key, source) {
     if (Model.sources.indexOf(source) < 0) return false
-    if (Model.timeoutKeys.concat(["hibernate", "lid"]).indexOf(key) < 0) return false
+    if (Model.timeoutKeys.concat(["hibernate", "lid", "keyboard"]).indexOf(key) < 0) return false
     return runHelper(["inherit", key, "--source", source, "--current", root.powerSource], key === "hibernate")
   }
 
   function setBatteryRule(kind, level, action) {
-    if (kind !== "low" && kind !== "critical") return false
+    if (Object.keys(Model.batteryActions).indexOf(kind) < 0) return false
     var args = ["set-battery-rule", kind]
     if (level >= 0) args = args.concat(["--level", String(Math.round(level))])
     if (action) args = args.concat(["--action", String(action)])
@@ -505,8 +528,9 @@ Item {
   }
 
   onSessionLockedChanged: if (!root.sessionLocked && root.idleCycleRunning) cancelIdleCycle()
-  // Bring Omarchy's screensaver and lock in line with the source, and let the
-  // battery rules see the change (plugging in re-arms them).
+  // Bring Omarchy's screensaver and lock, and the keyboard light, in line with
+  // the source, and let the battery rules see the change (plugging in re-arms
+  // them).
   onPowerSourceChanged: {
     if (root.configLoaded && root.engine) runHelper(["apply", "--current", root.powerSource])
     // Omarchy switches the profile on UPower's word; when UPower missed the
@@ -930,6 +954,7 @@ Item {
           ac: root.profileFor("ac"), battery: root.profileFor("battery") },
         lowFired: root.lowFired,
         criticalFired: root.criticalFired,
+        highFired: root.highFired,
         lidPresent: root.lidPresent,
         lidClosed: root.lidClosed,
         internalDisplay: root.internalDisplay,
@@ -960,13 +985,14 @@ Item {
     function set(key: string, value: string, source: string): bool {
       if (key === "lid") return root.setLid(value, source)
       if (key === "hibernate") return root.setHibernate(value, source)
+      if (key === "keyboard") return root.setKeyboard(value, source)
       return root.setTimeout(key, Number(value), source)
     }
     function inherit(key: string, source: string): bool { return root.inherit(key, source) }
     function setPowerProfile(source: string, profile: string): bool { return root.setPowerProfile(source, profile) }
     // Switch now without changing the plan (until the next plug or unplug).
     function overrideProfile(profile: string): bool { return root.overrideProfile(profile) }
-    // level -1 or action "" keeps that part.
+    // kind: low, critical or high; level -1 or action "" keeps that part.
     function setBatteryRule(kind: string, level: int, action: string): bool { return root.setBatteryRule(kind, level, action) }
     // bool, not void: qmllint (Qt 6.12) exits 255 on any `: void` annotation.
     function refresh(): bool { root.refresh(); return true }

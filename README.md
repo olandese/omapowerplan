@@ -10,11 +10,12 @@ set separately for **on battery** and **plugged in**, the way Windows does it.
 
 - **Battery:** charge, time left, health, the last 24 hours and the charge
   limit, as in Omarchy's own Power panel.
-- **Power plan:** power profile, screensaver, displays off, lock, sleep,
-  hibernate and lid closed, each set for on battery and for plugged in. When
-  you plug in or unplug, the plan switches over at once.
-- **When the battery is low:** notify you, switch to Power-saver, sleep,
-  hibernate or shut down, at the levels you choose.
+- **Power plan:** power profile, keyboard light, screensaver, displays off,
+  lock, sleep, hibernate and lid closed, each set for on battery and for
+  plugged in. When you plug in or unplug, the plan switches over at once.
+- **Battery rules:** at the levels you choose, notify you, switch to
+  Power-saver, sleep, hibernate or shut down when the battery runs low, or
+  remind you to unplug once it has charged.
 - **One widget instead of two:** it replaces Omarchy's Power widget and
   [Sandman](https://github.com/lgse/sandman), and keeps your Sandman timers.
 
@@ -90,7 +91,7 @@ To open the panel from a key instead, bind
 
 ### The panel
 
-The panel stays short. The battery history, the power plan and the low-battery
+The panel stays short. The battery history, the power plan and the battery
 rules fold away, one open at a time: click a section's header to open or close
 it. Each folded section says in a line what it holds: the plan, for instance,
 says what applies right now ("Now plugged in: Performance · Lock 5 min · Sleep
@@ -142,8 +143,8 @@ Middle-clicking the bar icon does the same without opening the panel.
 <img src="screenshots/power-plan.png" alt="The Power plan section unfolded: a grid with an On battery and a Plugged in column, and rows for Power profile, Screensaver, Displays off, Lock, Sleep, Hibernate and Lid closed" width="520">
 
 A grid with a column per power source, **On battery** and **Plugged in**, like
-Windows' power settings. Its rows are Power profile, Screensaver, Displays
-off, Lock, Sleep, Hibernate and Lid closed.
+Windows' power settings. Its rows are Power profile, Keyboard light,
+Screensaver, Displays off, Lock, Sleep, Hibernate and Lid closed.
 
 - Every cell shows what applies on that source. A computer without a battery
   gets a single column.
@@ -159,6 +160,12 @@ from the list:
 - **Custom…** turns the cell into a text box: type the time (`45` is
   minutes; `1:30`, `1h30`, `90m` and `30s` work too), Enter sets it, Esc or a
   click elsewhere leaves the cell as it was.
+- **Keyboard light** is left as it is (**Unchanged**) until you pick a
+  level: Off, the keyboard's own steps (Low and High on a ThinkPad), or a
+  percentage on a keyboard with many steps. It is set when you plug in or
+  unplug, and when you change it for the source in use. In between, the
+  keyboard's brightness keys work as usual. The row shows only on a computer
+  with a keyboard backlight.
 - **Displays off** offers only the times before the lock screen turns the
   displays off itself: Omarchy's lock does that 5 seconds after locking, and
   Lock Screen Explorer after its own delay. Past that, the cell reads **With
@@ -176,7 +183,7 @@ from the list:
   (only the laptop screen goes off), while Sleep and Hibernate still act. A
   line under the grid says which, in the warning colour for the second.
 
-### When the battery is low
+### Battery rules
 
 <img src="screenshots/low-battery.png" alt="The When the battery is low section unfolded: Low battery at 20% switches to Power-saver and notifies, Critical battery at 5% hibernates, with notes underneath on what covers the time asleep" width="520">
 
@@ -186,11 +193,15 @@ Choose a level and what happens there:
   or both. Power-saver lasts until you plug in.
 - **Critical battery** (3–30%) can do nothing, notify you, sleep, hibernate
   or shut down.
+- **High battery** (60–100%) is for charging: it can do nothing or remind
+  you to unplug the charger, to spare the battery.
 
-Each rule acts once each time the battery runs down, and only while the
-computer is awake. The lines under the rules say what covers the time it
-sleeps; in the picture, the warning in yellow says that nothing does yet,
-and how to change that (see [Hibernation](#hibernation)).
+Low and Critical act once each time the battery runs down, High once each
+time it charges up past its level. The rules act only while the computer is
+awake. The lines under the rules say what covers the time it sleeps; in the
+picture, the warning in yellow says that nothing does yet, and how to change
+that (see [Hibernation](#hibernation)). When Battery saver already stops the
+charge short of full, a line says so: High battery then has little to add.
 
 ## Hibernation
 
@@ -261,7 +272,7 @@ what UPower does on its own: its level and action are read from
   - The top-level values apply on both sources.
   - `ac` and `battery` hold only the settings that differ on that source. A
     value set the same on both is stored once, at the top level.
-  - `lowBattery` and `criticalBattery` hold the two rules.
+  - `lowBattery`, `criticalBattery` and `highBattery` hold the three rules.
 - **Screensaver and Lock:** these are Omarchy's own timers. Omapowerplan writes the
   values for the source in use to `~/.config/omarchy/shell.json`, and rewrites
   them when the source changes.
@@ -274,6 +285,15 @@ what UPower does on its own: its level and action are read from
 - **Lid:** the lid-close override in `~/.config/hypr/bindings.lua` is installed
   while any column picks an action Omapowerplan handles. If Sandman left its own
   block there, Omapowerplan replaces it.
+- **Keyboard light:** set with `brightnessctl`, as Omarchy's brightness keys
+  do, on the first `*kbd_backlight*` light in `/sys/class/leds`; no password
+  needed. It is also set when Omapowerplan starts. It is never polled, so a
+  change from the keys stays until the next plug or unplug.
+  - Omarchy's lock screen turns the light off and back on with
+    `omarchy-brightness-keyboard`, which keeps the level to bring back in
+    `$XDG_RUNTIME_DIR`. If you plug in or unplug while the lock has the light
+    off, Omapowerplan changes that level instead, under the same lock, so the
+    light comes back at the new level when you wake the screen.
 - **Power profiles:** these are Omarchy's: it keeps one per source in
   `~/.local/state/omarchy/powerprofiles/` and switches when you plug in or
   unplug. Picking a profile in the plan for the source in use applies it at
@@ -291,6 +311,9 @@ what UPower does on its own: its level and action are read from
     the Plugged in profile.
   - Omarchy's own warning at 10% and UPower's last-resort action at 2% stay as
     they are.
+- **High battery:** the mirror of the low rule. It acts once per charge, when
+  the level is crossed going up while plugged in, and unplugging resets it.
+  Plugged in already past the level, it waits for the next charge.
 
 ## Command line
 
@@ -300,9 +323,11 @@ Omapowerplan answers on the shell's IPC target `olandese.omapowerplan`:
 omarchy-shell olandese.omapowerplan status
 omarchy-shell olandese.omapowerplan set sleep 900 battery          # seconds; source default, ac or battery
 omarchy-shell olandese.omapowerplan set lid display default
+omarchy-shell olandese.omapowerplan set keyboard 0 battery         # percent, off, or unchanged
 omarchy-shell olandese.omapowerplan inherit sleep battery          # follow the top-level value again
 omarchy-shell olandese.omapowerplan setPowerProfile battery power-saver
 omarchy-shell olandese.omapowerplan setBatteryRule low 20 saver    # -1 or "" keeps that part
+omarchy-shell olandese.omapowerplan setBatteryRule high 80 notify  # low, critical or high
 omarchy-shell olandese.omapowerplan set hibernate low-battery default
 omarchy-shell olandese.omapowerplan applyHibernate                 # write systemd's setting (asks for the password)
 omarchy-shell olandese.omapowerplan setUpHibernation               # Omarchy's hibernation setup, in a terminal

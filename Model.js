@@ -13,18 +13,30 @@ var hibernatePresets = [0, 1800, 3600, 7200, 14400, 28800]
 // its battery runs low, and needs no system-wide setting for it.
 var hibernateLowBattery = "low-battery"
 var lidActions = ["system", "nothing", "display", "sleep", "hibernate"]
+// The keyboard light: left alone (the default), or a level in percent, 0
+// being off. Percent, not the device's steps, so a plan means the same on
+// another keyboard; keyboardLevel finds the step.
+var keyboardUnchanged = "unchanged"
+// A keyboard with up to this many steps has them named (Low, High); one with
+// more is offered percentages.
+var keyboardNamedSteps = 3
+var keyboardStepNames = [[], ["off", "on"], ["off", "low", "high"], ["off", "low", "medium", "high"]]
+var keyboardPercentPresets = [25, 50, 75, 100]
 var sources = ["ac", "battery"]
 var timeoutKeys = ["screensaver", "display", "lock", "sleep"]
 var batteryActions = {
   low: ["nothing", "notify", "saver", "saver-notify"],
-  critical: ["nothing", "notify", "sleep", "hibernate", "poweroff"]
+  critical: ["nothing", "notify", "sleep", "hibernate", "poweroff"],
+  high: ["nothing", "notify"]
 }
 // UPower takes its own last-resort action at 2%, so critical stays above it.
-var batteryLevelRange = { low: [5, 80], critical: [3, 30] }
-var batteryLevelPresets = { low: [10, 15, 20, 25, 30, 40, 50], critical: [3, 5, 7, 10, 15] }
+// High is for charging: the level to unplug at.
+var batteryLevelRange = { low: [5, 80], critical: [3, 30], high: [60, 100] }
+var batteryLevelPresets = { low: [10, 15, 20, 25, 30, 40, 50], critical: [3, 5, 7, 10, 15], high: [80, 85, 90, 95, 100] }
 var defaultBatteryRules = {
   low: { level: 20, action: "nothing" },
-  critical: { level: 5, action: "nothing" }
+  critical: { level: 5, action: "nothing" },
+  high: { level: 80, action: "nothing" }
 }
 
 var maxTimeoutSeconds = 7 * 24 * 60 * 60
@@ -76,6 +88,67 @@ function normalizedLidAction(value) {
   return lidActions.indexOf(action) >= 0 ? action : "system"
 }
 
+function isKeyboardPercent(value) {
+  return typeof value === "number" && Math.round(value) === value && value >= 0 && value <= 100
+}
+
+function normalizedKeyboard(value) {
+  return value === keyboardUnchanged || isKeyboardPercent(value) ? value : keyboardUnchanged
+}
+
+// A keyboard light setting asked for (the panel, IPC): "unchanged", "off" or
+// a whole percent. -1 when it cannot be used.
+function requestedKeyboard(value) {
+  var text = String(value === undefined || value === null ? "" : value).trim()
+  if (text === keyboardUnchanged) return keyboardUnchanged
+  if (text === "off") return 0
+  if (!/^\d{1,3}$/.test(text)) return -1
+  var percent = Number(text)
+  return percent <= 100 ? percent : -1
+}
+
+// The device's step for a level in percent: the nearest, but never 0 for a
+// level above 0, so Low on a keyboard with few steps does not round to off.
+// The same as omapowerplan.py keyboard_level, which sets it.
+function keyboardLevel(percent, max) {
+  var top = Math.round(Number(max))
+  var value = Number(percent)
+  if (!(top >= 1) || !(value > 0)) return 0
+  return Math.max(1, Math.min(top, Math.floor(value * top / 100 + 0.5)))
+}
+
+// The levels offered for a keyboard, in percent: each of its steps when it
+// has few, else a few percentages. Off first.
+function keyboardChoices(max) {
+  var top = Math.round(Number(max))
+  if (!(top >= 1)) return []
+  if (top > keyboardNamedSteps) return [0].concat(keyboardPercentPresets)
+  var choices = [0]
+  for (var step = 1; step <= top; step++) choices.push(Math.round(step * 100 / top))
+  return choices
+}
+
+// What a setting is called on this keyboard: "unchanged", "off", the name of
+// its step ("low", "medium", "high", "on") on one with few steps, or "" when
+// it is shown as a percentage.
+function keyboardStepName(value, max) {
+  if (value === keyboardUnchanged) return keyboardUnchanged
+  var percent = Number(value)
+  if (percent === 0) return "off"
+  var top = Math.round(Number(max))
+  if (!(top >= 1) || top > keyboardNamedSteps) return ""
+  return keyboardStepNames[top][keyboardLevel(percent, top)]
+}
+
+// The choice a setting shows as: on a keyboard with few steps, the step it
+// lands on (25% on a two-step keyboard is Low, 50%), else itself.
+function keyboardChoice(value, max) {
+  if (value === keyboardUnchanged) return keyboardUnchanged
+  var top = Math.round(Number(max))
+  if (top >= 1 && top <= keyboardNamedSteps) return String(Math.round(keyboardLevel(value, top) * 100 / top))
+  return String(value)
+}
+
 function lidActionLabel(action) {
   switch (normalizedLidAction(action)) {
   case "nothing": return "Do nothing"
@@ -106,10 +179,12 @@ function parseConfig(raw) {
     sleep: normalizedSeconds(parsed.sleep, 0, true),
     hibernate: normalizedHibernate(parsed.hibernate),
     lid: normalizedLidAction(parsed.lid),
+    keyboard: normalizedKeyboard(parsed.keyboard),
     ac: normalizedOverrides(parsed.ac),
     battery: normalizedOverrides(parsed.battery),
     lowBattery: batteryRule(parsed.lowBattery, "low"),
-    criticalBattery: batteryRule(parsed.criticalBattery, "critical")
+    criticalBattery: batteryRule(parsed.criticalBattery, "critical"),
+    highBattery: batteryRule(parsed.highBattery, "high")
   }
 }
 
@@ -128,6 +203,7 @@ function normalizedOverrides(value) {
   }
   if (value.hibernate === 0) result.hibernate = 0
   if (typeof value.lid === "string" && lidActions.indexOf(value.lid) >= 0) result.lid = value.lid
+  if (value.keyboard === keyboardUnchanged || isKeyboardPercent(value.keyboard)) result.keyboard = value.keyboard
   return result
 }
 
@@ -147,7 +223,8 @@ function effectiveConfig(config, source) {
   var base = config || parseConfig("{}")
   var result = {
     screensaver: base.screensaver, display: base.display, lock: base.lock,
-    sleep: base.sleep, hibernate: base.hibernate, lid: base.lid
+    sleep: base.sleep, hibernate: base.hibernate, lid: base.lid,
+    keyboard: normalizedKeyboard(base.keyboard)
   }
   var own = sources.indexOf(source) >= 0 && base[source] ? base[source] : {}
   for (var key in own) result[key] = own[key]
@@ -190,16 +267,26 @@ function batteryActionLabel(action) {
 // fire on the first reading (switching to Power saver at login is harmless),
 // but the critical one only when the level is crossed while the shell runs,
 // so a login on a nearly flat battery is not met with an instant shutdown.
+// The high action is their mirror while plugged in: once per charge, when
+// the level is crossed going up (previousPlugged is the reading before, on
+// the charger), and unplugging re-arms it. Plugged in already past the level,
+// there is nothing to say until the next charge.
 function batteryStep(state) {
   var s = state || {}
-  var result = { lowFired: !!s.lowFired, criticalFired: !!s.criticalFired, runLow: false, runCritical: false }
-  if (!s.onBattery || !(s.percentage >= 0)) {
-    if (!s.onBattery) {
-      result.lowFired = false
-      result.criticalFired = false
+  var result = { lowFired: !!s.lowFired, criticalFired: !!s.criticalFired, highFired: !!s.highFired,
+    runLow: false, runCritical: false, runHigh: false }
+  if (!s.onBattery) {
+    result.lowFired = false
+    result.criticalFired = false
+    var high = s.high || defaultBatteryRules.high
+    if (s.percentage >= 0 && !result.highFired && high.action !== "nothing" && s.percentage >= high.level) {
+      result.highFired = true
+      result.runHigh = s.previousPlugged >= 0 && s.previousPlugged < high.level
     }
     return result
   }
+  result.highFired = false
+  if (!(s.percentage >= 0)) return result
   var low = s.low || defaultBatteryRules.low
   var critical = s.critical || defaultBatteryRules.critical
   if (!result.lowFired && low.action !== "nothing" && s.percentage <= low.level) {

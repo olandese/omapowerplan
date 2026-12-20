@@ -5,7 +5,7 @@
   "version": "0.3.1",
   "author": "Marco Mansi",
   "license": "MIT",
-  "description": "Battery and power plans per power source: profile, screensaver, displays off, lock, sleep, hibernate, lid, and what to do when the battery runs low.",
+  "description": "Battery and power plans per power source: profile, keyboard light, screensaver, displays off, lock, sleep, hibernate, lid, and what to do when the battery runs low or has charged.",
   "kinds": [
     "service",
     "bar-widget"
