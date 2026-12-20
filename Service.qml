@@ -145,6 +145,28 @@ Item {
   property int lastPluggedPercent: -1
   property bool highFired: false
 
+  // ---------- What a sleep costs ----------
+  // Every sleep is noted, whoever starts it: logind announces each one
+  // (PrepareForSleep), and the shell runs on through it, hibernation too.
+  // The helper keeps the notes in the plugin's own state file
+  // (omapowerplan.py sleep-log); this is its latest answer:
+  // { pending, sleeps }, the last sleeps oldest first.
+  property var sleepLog: null
+  property var sleepLogQueue: []
+  property string sleepLogStep: ""
+  property bool sleepLogWaiting: false
+  // From logind's announcement to the wake-up. A delay lock holds the sleep
+  // back until the note going in is on disk (at most logind's
+  // InhibitDelayMaxSec, 5 s by default), so it is written before the freeze.
+  property bool sleeping: false
+  property real sleepingSince: 0
+  // The battery can report its old charge for a few seconds after waking:
+  // it is read 10 s after, and again at 30 s and 60 s while it has not moved.
+  property int wakeReads: 0
+  readonly property var wakeReadDelays: [10000, 20000, 30000]
+  // From the Test… button until the test has an outcome (sleepLog.test).
+  property bool hibernateTesting: false
+
   function profileFor(source) {
     var stored = source === "battery" ? storedBatteryProfile : storedAcProfile
     if (stored && (availableProfiles.length === 0 || availableProfiles.indexOf(stored) >= 0)) return stored
@@ -256,6 +278,111 @@ Item {
     batteryActionProcess.command = root.batteryActionQueue[0]
     root.batteryActionQueue = root.batteryActionQueue.slice(1)
     batteryActionProcess.running = true
+  }
+
+  // The sleep log's steps run one at a time: a wake-up can arrive while the
+  // note going in is still being written.
+  function runSleepLog(args, step) {
+    root.sleepLogQueue = root.sleepLogQueue.concat([{ args: args, step: step || "" }])
+    pumpSleepLog()
+  }
+
+  function pumpSleepLog() {
+    if (sleepLogProcess.running || root.sleepLogQueue.length === 0) return
+    var next = root.sleepLogQueue[0]
+    root.sleepLogQueue = root.sleepLogQueue.slice(1)
+    root.sleepLogStep = next.step
+    var command = ["python3", root.helperPath].concat(next.args)
+    // The test hibernates while it runs: a time limit counts the time asleep
+    // too, and would cut the helper off as the computer comes back.
+    sleepLogProcess.command = next.step === "test" ? command : TimeLimit.limited("helper", command)
+    sleepLogProcess.running = true
+  }
+
+  function takeSleepLog(text) {
+    var log = null
+    try { log = JSON.parse(String(text)) } catch (error) { log = null }
+    root.sleepLogWaiting = !!(log && log.waiting === true)
+    if (log && Array.isArray(log.sleeps)) root.sleepLog = log
+  }
+
+  function finishSleepLogStep(step) {
+    if (step === "begin") {
+      // The note is on disk (or could not be written): let the sleep go on.
+      if (sleepLock.running) sleepLock.running = false
+    } else if (step === "read") {
+      if (root.sleepLogWaiting && root.wakeReads < root.wakeReadDelays.length) readAfterWakeLater()
+      else root.wakeReads = 0
+    }
+    // A test ends with systemctl's refusal, or once the computer is back.
+    var test = root.sleepLog ? root.sleepLog.test : null
+    if (step === "test") hibernateTestTimeout.restart()
+    if (root.hibernateTesting && step !== "" && (step === "settle" || !(test && test.state === "pending"))) {
+      root.hibernateTesting = false
+      hibernateTestTimeout.stop()
+    }
+  }
+
+  // Hibernate now, to see that this computer comes back from it: the same
+  // request as the lid's and the critical battery's Hibernate, after the same
+  // check. The helper notes the attempt first, so a computer that never
+  // comes back is told at the next start (omapowerplan.py test-hibernate).
+  function testHibernate() {
+    if (!root.engine || !root.hibernateAvailable || root.hibernateTesting) return false
+    root.hibernateTesting = true
+    runSleepLog(["test-hibernate"], "test")
+    return true
+  }
+
+  // The service's power source goes along for a computer whose kernel shows
+  // no charger; the helper asks the kernel first.
+  function sleepLogArguments(step) {
+    return ["sleep-log", step, "--on-battery", root.onBattery ? "yes" : "no"]
+  }
+
+  function handlePrepareForSleep(starting) {
+    if (!root.engine) return
+    if (starting) {
+      // Asleep again before the last wake-up was read: read it now.
+      if (root.wakeReads > 0) {
+        wakeReadTimer.stop()
+        root.wakeReads = 0
+        runSleepLog(sleepLogArguments("end").concat(["--final"]))
+      }
+      root.sleeping = true
+      root.sleepingSince = Date.now()
+      hibernateTestTimeout.stop()
+      runSleepLog(sleepLogArguments("begin"), "begin")
+      return
+    }
+    root.sleeping = false
+    ensureSleepWatch()
+    runSleepLog(sleepLogArguments("wake"))
+    root.wakeReads = 0
+    readAfterWakeLater()
+  }
+
+  function readAfterWakeLater() {
+    wakeReadTimer.interval = root.wakeReadDelays[root.wakeReads]
+    root.wakeReads += 1
+    wakeReadTimer.restart()
+  }
+
+  function readAfterWake() {
+    var last = root.wakeReads >= root.wakeReadDelays.length
+    runSleepLog(sleepLogArguments("end").concat(last ? ["--final"] : []), "read")
+  }
+
+  // The monitor runs while this copy is the engine; the delay lock too, with
+  // a battery to note, except during a sleep, once the note let it go.
+  function ensureSleepWatch() {
+    if (root.engine !== sleepMonitor.running) sleepMonitor.running = root.engine
+    // A wake-up the monitor missed while it restarted: the wall clock, which
+    // runs on through a sleep, tells. Seen twice, a wake-up does no harm.
+    if (root.sleeping && Date.now() - root.sleepingSince > 60000) handlePrepareForSleep(false)
+    if (root.sleeping) return
+    var lock = root.engine && root.batteryPresent
+    if (lock !== sleepLock.running) sleepLock.running = lock
   }
 
   function refreshLockState() {
@@ -562,6 +689,9 @@ Item {
     if (root.engineStarted) return
     root.engineStarted = true
     initializeProcess.running = true
+    // A note left by a shell that stopped during or right after a sleep.
+    runSleepLog(["sleep-log", "recover"])
+    ensureSleepWatch()
   }
 
   onEngineChanged: if (root.engine) startEngine()
@@ -959,6 +1089,70 @@ Item {
     }
   }
 
+  // logind's announcements of every sleep and wake-up: the plugin's own, a lid
+  // left to Omarchy, Suspend from Omarchy's menu. Not LidService's monitor:
+  // that one runs only while a lid action is set, inside a lock that changes
+  // with it. It and the sleep lock below run as long as the shell does, so
+  // neither has a time limit.
+  Process {
+    id: sleepMonitor
+    command: ["gdbus", "monitor", "--system", "--dest", "org.freedesktop.login1", "--object-path", "/org/freedesktop/login1"]
+    stdout: SplitParser {
+      onRead: function(line) {
+        var text = String(line)
+        if (text.indexOf(".PrepareForSleep (") >= 0) root.handlePrepareForSleep(text.indexOf("(true") >= 0)
+      }
+    }
+  }
+
+  Process {
+    id: sleepLock
+    command: ["systemd-inhibit", "--what=sleep", "--mode=delay", "--who=Omapowerplan",
+      "--why=Note the battery level before sleeping", "sleep", "infinity"]
+  }
+
+  // Starts the monitor and the lock, and again if either ends.
+  Timer {
+    interval: 5000
+    repeat: true
+    running: true
+    onTriggered: root.ensureSleepWatch()
+  }
+
+  Process {
+    id: sleepLogProcess
+    stdout: StdioCollector { waitForEnd: true }
+    stderr: SplitParser { onRead: function(line) { console.info(line) } }
+    onExited: function(exitCode, exitStatus) {
+      // A run cut off keeps the log as it was, but its step still finishes:
+      // the sleep it holds back must go on.
+      if (!OmapowerplanBridge.Bridge.timedOut("sleepLogProcess", sleepLogProcess, exitCode, exitStatus))
+        root.takeSleepLog(sleepLogProcess.stdout.text)
+      var step = root.sleepLogStep
+      root.sleepLogStep = ""
+      // Deferred: the process still reports running while it signals exit.
+      Qt.callLater(function() {
+        root.finishSleepLogStep(step)
+        root.pumpSleepLog()
+      })
+    }
+  }
+
+  Timer {
+    id: wakeReadTimer
+    repeat: false
+    onTriggered: root.readAfterWake()
+  }
+
+  // A test systemctl took but no sleep followed: the helper looks in the
+  // journal, in case the monitor missed it, and else calls the test lost.
+  Timer {
+    id: hibernateTestTimeout
+    interval: 150000
+    repeat: false
+    onTriggered: if (!root.sleeping) root.runSleepLog(["sleep-log", "recover"], "settle")
+  }
+
   IpcHandler {
     target: "olandese.omapowerplan"
     enabled: root.engine
@@ -988,6 +1182,13 @@ Item {
         hibernateSetupAvailable: root.hibernateSetupAvailable,
         hibernateAfterSleep: root.hibernateAfterSleep,
         sleepConfig: root.sleepConfigStatus,
+        // The last sleeps, oldest first, and what light sleep typically costs.
+        sleeps: root.sleepLog ? root.sleepLog.sleeps : [],
+        lightSleepDrain: Model.lightSleepDrain(root.sleepLog ? root.sleepLog.sleeps : []),
+        // The last hibernation test: state "pending", "resumed", "refused",
+        // "failed", "no-resume" or "lost".
+        hibernateTest: root.sleepLog ? root.sleepLog.test : null,
+        hibernateTesting: root.hibernateTesting,
         idle: idleMonitor.isIdle,
         sessionLocked: root.sessionLocked,
         stayAwake: root.stayAwake,
@@ -1024,5 +1225,7 @@ Item {
     // Write systemd's sleep settings for the plan (asks for the password).
     function applyHibernate(): bool { return root.applySleepConfig() }
     function setUpHibernation(): bool { return root.setUpHibernation() }
+    // Hibernate now, to test it; status() then says how it went.
+    function testHibernate(): bool { return root.testHibernate() }
   }
 }

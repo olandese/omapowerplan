@@ -529,3 +529,43 @@ test("the high rule says when Battery saver already spares the battery", () => {
   assert.equal(powerModel.highRuleNote(0, false, tr), "");
   assert.equal(powerModel.highRuleNote(100, false, tr), "");
 });
+
+function sleep(hours, from, to, extra) {
+  return Object.assign({ start: 1000, end: 1000 + hours * 3600, from: from, to: to,
+    power: "battery", kind: "light", hibernatedAt: null, rate: (from - to) / hours, watts: null }, extra || {});
+}
+
+test("the last sleep is the newest one kept", () => {
+  assert.equal(model.lastSleep([]), null);
+  assert.equal(model.lastSleep(null), null);
+  assert.equal(model.lastSleep([sleep(1, 80, 79), sleep(2, 70, 68)]).from, 70);
+});
+
+test("light sleep's typical cost shows once a few sleeps tell it", () => {
+  assert.equal(model.lightSleepDrain([sleep(8, 80, 73.6), sleep(2, 70, 68.4)]), null);
+  const drain = model.lightSleepDrain([sleep(8, 80, 73.6), sleep(2, 70, 68.4), sleep(6, 90, 85.2)]);
+  assert.equal(drain.count, 3);
+  // Taken together: 12.8% over 16 hours, so the long nights weigh most.
+  assert.ok(Math.abs(drain.perHour - 0.8) < 1e-9);
+});
+
+test("only light sleeps on battery with a rate count toward the typical cost", () => {
+  const counted = [sleep(8, 80, 72), sleep(8, 80, 72), sleep(8, 80, 72)];
+  const others = [
+    sleep(8, 80, 79, { kind: "both", hibernatedAt: 3000 }),
+    sleep(8, 80, 79, { kind: "unknown" }),
+    sleep(8, 80, 70, { power: "plugged-in", rate: null }),
+    sleep(0.2, 80, 79.9, { rate: null }),
+    sleep(8, 80, null, { kind: "no-resume", rate: null }),
+  ];
+  assert.equal(model.lightSleepDrain(counted.concat(others)).count, 3);
+  assert.equal(model.lightSleepDrain(counted.concat(others)).perHour, 1);
+  assert.equal(model.lightSleepDrain(others.concat(counted.slice(1))), null);
+});
+
+test("sleep percentages keep one decimal below 10", () => {
+  assert.equal(model.roundedPercent(0.834), 0.8);
+  assert.equal(model.roundedPercent(6), 6);
+  assert.equal(model.roundedPercent(12.6), 13);
+  assert.equal(model.roundedPercent(-0.04), 0);
+});

@@ -203,6 +203,83 @@ Panel {
     return tr("omapowerplan.sleepConfig.pending")
   }
 
+  // ---------- What a sleep costs (the service's sleep log) ----------
+  // Shown under the Hibernate row: what a night in light sleep costs here is
+  // what its choices (Off, Low battery, a delay) are weighed against.
+  readonly property var sleeps: service && service.sleepLog && Array.isArray(service.sleepLog.sleeps)
+    ? service.sleepLog.sleeps : []
+  readonly property var lastSleep: batteryPresent ? Model.lastSleep(sleeps) : null
+  readonly property var lightSleepDrain: batteryPresent ? Model.lightSleepDrain(sleeps) : null
+
+  function sleepPercent(value) { return Commons.I18n.formatNumber(Model.roundedPercent(value)) + "%" }
+
+  readonly property string lastSleepText: {
+    var sleep = lastSleep
+    if (!sleep) return ""
+    if (sleep.kind === "no-resume") return tr("omapowerplan.sleep.noResume")
+    var length = usageDuration(Math.max(0, Number(sleep.end) - Number(sleep.start)))
+    var text
+    if (sleep.power === "ac") text = tr("omapowerplan.sleep.lastPluggedIn").arg(length)
+    else if (["plugged-in", "unplugged", "mixed"].indexOf(sleep.power) >= 0) text = tr("omapowerplan.sleep.chargerChanged").arg(length)
+    else if (typeof sleep.from !== "number" || typeof sleep.to !== "number") text = tr("omapowerplan.sleep.last").arg(length)
+    else if (typeof sleep.rate === "number" && sleep.kind !== "both")
+      text = tr("omapowerplan.sleep.lastRate").arg(length).arg(sleepPercent(sleep.from - sleep.to)).arg(sleepPercent(sleep.rate))
+    else text = tr("omapowerplan.sleep.lastDrop").arg(length).arg(sleepPercent(sleep.from - sleep.to))
+    // How it slept, when Hibernate could have made a difference.
+    if (sleep.kind === "both" && typeof sleep.hibernatedAt === "number")
+      text += " " + tr("omapowerplan.sleep.hibernatedAfter").arg(usageDuration(sleep.hibernatedAt - sleep.start))
+    else if (sleep.kind === "hibernate") text += " " + tr("omapowerplan.sleep.hibernated")
+    else if (sleep.kind === "unknown" && hibernateUsable) text += " " + tr("omapowerplan.sleep.kindUnknown")
+    return text
+  }
+  readonly property string lightSleepText: lightSleepDrain
+    ? tr("omapowerplan.sleep.typical").arg(sleepPercent(lightSleepDrain.perHour)).arg(Commons.I18n.formatNumber(lightSleepDrain.count))
+    : ""
+
+  // ---------- Testing hibernation ----------
+  // Offered once hibernation is set up: some graphics drivers fail to resume,
+  // and that is better learned on purpose than on a laptop left asleep.
+  readonly property bool hibernateTestShown: hibernateUsable && service.hibernateAvailable
+  property bool hibernateTestAsking: false
+  readonly property var hibernateTest: service && service.sleepLog ? service.sleepLog.test : null
+  readonly property bool hibernateTestRunning: !!service
+    && (service.hibernateTesting || (!!hibernateTest && hibernateTest.state === "pending"))
+
+  // Today's times alone; another day's with the date.
+  function testTime(seconds) {
+    var date = new Date(Number(seconds) * 1000)
+    if (date.toDateString() === new Date().toDateString()) return usageTime(seconds)
+    return Qt.locale(Commons.I18n.formatLocale).toString(date, "d MMM HH:mm")
+  }
+
+  // What the last test came to; the hint to run one until there is one.
+  readonly property string hibernateTestText: {
+    var test = hibernateTest
+    if (hibernateTestRunning) return tr("omapowerplan.hibernate.testRunning")
+    if (!test) return tr("omapowerplan.hibernate.testHint")
+    if (test.state === "resumed")
+      return tr(test.hibernated === true ? "omapowerplan.hibernate.testResumed" : "omapowerplan.hibernate.testUnconfirmed")
+        .arg(testTime(test.resumedAt))
+    if (test.state === "refused") return tr("omapowerplan.hibernate.testRefused").arg(String(test.reason || ""))
+    if (test.state === "failed")
+      return test.reason ? tr("omapowerplan.hibernate.testFailed").arg(String(test.reason))
+        : tr("omapowerplan.hibernate.testFailedUnknown")
+    if (test.state === "no-resume") return tr("omapowerplan.hibernate.testNoResume").arg(testTime(test.at))
+    return tr("omapowerplan.hibernate.testLost").arg(testTime(test.at))
+  }
+  readonly property bool hibernateTestWarning: !hibernateTestRunning && !!hibernateTest
+    && hibernateTest.state !== "resumed"
+
+  function askHibernateTest() {
+    if (!service || !hibernateTestShown || hibernateTestRunning) return
+    root.hibernateTestAsking = true
+  }
+
+  function answerHibernateTest(go) {
+    root.hibernateTestAsking = false
+    if (go && service) service.testHibernate()
+  }
+
   function upowerStates() {
     return {
       Charging: UPowerDeviceState.Charging,
@@ -593,6 +670,7 @@ Panel {
         rows.push({ id: "plan:" + planRows[i], count: columns.length })
       }
       if (sleepConfigNote !== "" && sleepConfigFixable) rows.push({ id: "sleepConfig", count: 1 })
+      if (hibernateTestShown) rows.push({ id: "plan:hibernateTest", count: 1 })
     }
     if (batteryPresent) rows.push({ id: "section:low", count: 1 })
     if (lowOpen) for (var k = 0; k < ruleKinds.length; k++) rows.push({ id: "rule:" + ruleKinds[k], count: 2 })
@@ -629,6 +707,7 @@ Panel {
     if (focusRow === "section:low") { toggleSection("low"); return }
     if (focusRow === "plan:hibernate" && hibernateCanSetUp) { service.setUpHibernation(); return }
     if (focusRow === "sleepConfig") { service.applySleepConfig(); return }
+    if (focusRow === "plan:hibernateTest") { askHibernateTest(); return }
     var dropdown = root.dropdowns[focusRow + ":" + focusCol]
     if (dropdown) dropdown.open()
   }
@@ -859,6 +938,7 @@ Panel {
   onOpenedChanged: {
     if (!opened) {
       root.editCell = ""
+      root.hibernateTestAsking = false
       return
     }
     chargeLimitError = ""
@@ -1041,7 +1121,7 @@ Panel {
       property alias heroStatus: heroStatus
       anchors.fill: parent
       implicitHeight: column.implicitHeight
-      blocked: root.openPopups > 0 || root.editCell !== ""
+      blocked: root.openPopups > 0 || root.editCell !== "" || root.hibernateTestAsking
       onMoveRequested: function(dx, dy) {
         if (!root.cursorActive) { root.cursorActive = true; root.moveCursor(0, 0); return }
         root.moveCursor(dx, dy)
@@ -1049,6 +1129,28 @@ Panel {
       onActivateRequested: if (root.cursorActive) root.activateCursor()
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
+
+      // Hibernating is the one thing in the panel that cannot wait: ask first.
+      ConfirmDialog {
+        anchors.fill: parent
+        z: 20
+        opened: root.hibernateTestAsking
+        message: root.tr("omapowerplan.hibernate.testAsk")
+        confirmText: root.tr("omapowerplan.hibernate.testGo")
+        fontFamily: root.bar.fontFamily
+        onOpenedChanged: {
+          // Return confirms, as in Omarchy's other confirmations.
+          selectedIndex = 1
+          if (opened) forceActiveFocus()
+          else if (root.opened && panel.loadedContent) panel.loadedContent.forceActiveFocus()
+        }
+        Keys.onPressed: function(event) {
+          handleKey(event)
+          event.accepted = true
+        }
+        onCanceled: root.answerHibernateTest(false)
+        onConfirmed: root.answerHibernateTest(true)
+      }
 
       Flickable {
         id: flick
@@ -2016,6 +2118,66 @@ Panel {
                   root.focusCol = 0
                 }
                 onClicked: root.service.applySleepConfig()
+              }
+            }
+
+            // Test hibernation, and what the last test came to.
+            Item {
+              visible: root.planOpen && root.hibernateTestShown
+              width: parent.width
+              implicitHeight: Math.max(hibernateTestLabel.implicitHeight, testButton.implicitHeight)
+
+              Text {
+                id: hibernateTestLabel
+                anchors.left: parent.left
+                anchors.right: testButton.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                text: (root.hibernateTestWarning ? "󰀦  " : "") + root.hibernateTestText
+                color: root.hibernateTestWarning ? Commons.Color.warning : root.bar.foreground
+                opacity: root.hibernateTestWarning ? 1 : 0.6
+                font.family: root.bar.fontFamily
+                font.pixelSize: root.hibernateTestWarning ? Style.font.caption : Style.font.bodySmall
+              }
+
+              Button {
+                id: testButton
+                enabled: !root.hibernateTestRunning
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.tr("omapowerplan.hibernate.test")
+                fontSize: Style.font.bodySmall
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                bordered: true
+                hasCursor: root.hasCursor("plan:hibernateTest", 0)
+                onHovered: function(h) {
+                  if (!h) return
+                  root.cursorActive = true
+                  root.focusRow = "plan:hibernateTest"
+                  root.focusCol = 0
+                }
+                onClicked: root.askHibernateTest()
+              }
+            }
+
+            // What the last sleep cost, and light sleep typically.
+            Repeater {
+              model: [
+                { text: root.lastSleepText, warn: !!root.lastSleep && root.lastSleep.kind === "no-resume" },
+                { text: root.lightSleepText, warn: false }
+              ]
+
+              InfoLabel {
+                required property var modelData
+                visible: root.planOpen && modelData.text !== ""
+                width: planSection.width
+                wrapMode: Text.WordWrap
+                text: modelData.text
+                color: modelData.warn ? Commons.Color.warning : root.bar.foreground
+                opacity: modelData.warn ? 1 : 0.6
               }
             }
 

@@ -378,6 +378,45 @@ function displayFollowsLock(displaySeconds, cap) {
   return cap > 0 && (!(display > 0) || display >= cap)
 }
 
+// ---------- What a sleep costs ----------
+// The sleeps omapowerplan.py sleep-log keeps, oldest first. A typical rate
+// for light sleep shows once this many sleeps tell it.
+var lightSleepMinimum = 3
+
+function lastSleep(sleeps) {
+  return Array.isArray(sleeps) && sleeps.length > 0 ? sleeps[sleeps.length - 1] : null
+}
+
+// What light sleep costs on this computer, in % an hour: the sleeps on
+// battery throughout, in light sleep only and long enough to have a rate,
+// taken together, so a long night counts for more than a short nap.
+// null until there are enough of them.
+function lightSleepDrain(sleeps) {
+  var list = Array.isArray(sleeps) ? sleeps : []
+  var count = 0
+  var drop = 0
+  var hours = 0
+  for (var i = 0; i < list.length; i++) {
+    var sleep = list[i]
+    if (!sleep || sleep.kind !== "light" || sleep.power !== "battery" || typeof sleep.rate !== "number") continue
+    var length = (Number(sleep.end) - Number(sleep.start)) / 3600
+    var used = Number(sleep.from) - Number(sleep.to)
+    if (!(length > 0) || !isFinite(used)) continue
+    count++
+    hours += length
+    drop += Math.max(0, used)
+  }
+  if (count < lightSleepMinimum) return null
+  return { perHour: drop / hours, count: count }
+}
+
+// A percentage to show: one decimal below 10, whole above.
+function roundedPercent(value) {
+  var number = Math.max(0, Number(value))
+  if (!isFinite(number)) return 0
+  return number < 10 ? Math.round(number * 10) / 10 : Math.round(number)
+}
+
 // A time typed into a cell after picking "Custom…", in seconds, or -1 when it
 // cannot be read. A bare number is minutes ("45"); "1:30" is hours and
 // minutes; numbers can carry h, m or s ("1h30", "1h 30m", "90m", "30s"), and a

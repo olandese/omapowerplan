@@ -1232,6 +1232,14 @@ def parser() -> argparse.ArgumentParser:
     sleep_now.add_argument("--hibernate-after", action="store_true")
     sleep_now.add_argument("--idle", action="store_true",
                            help="requested by the idle timer: back off while a sleep inhibitor is held")
+    sleep_log = commands.add_parser("sleep-log", help="note the battery going into and coming out of a sleep")
+    sleep_log.add_argument("step", choices=("begin", "wake", "end", "recover", "show"))
+    sleep_log.add_argument("--on-battery", choices=("yes", "no"),
+                           help="the service's power source, used when the kernel shows no charger")
+    sleep_log.add_argument("--final", action="store_true",
+                           help="end: take the battery reading even if it has not moved yet")
+    sleep_log.add_argument("--at", type=float, help="when it happened, in seconds since the epoch (default: now)")
+    commands.add_parser("test-hibernate", help="hibernate now, to see that this computer comes back from it")
     return result
 
 
@@ -1417,6 +1425,439 @@ def exit_on_terminate() -> None:
     signal.signal(signal.SIGTERM, lambda signum, _frame: sys.exit(128 + signum))
 
 
+# ---------- What a sleep costs ----------
+# The service notes the battery going into every sleep and coming out of it,
+# whoever started it, on logind's PrepareForSleep. The notes live in the
+# plugin's own state file: the last sleeps, and the one under way.
+SLEEP_LOG_LIMIT = 20
+# Shorter sleeps get no rate: the battery reports its charge in steps too
+# coarse to tell from a few minutes.
+SLEEP_RATE_MIN_SECONDS = 30 * 60
+# A reading that has not moved since going in counts as stale only after a
+# sleep long enough to cost something.
+SLEEP_STALE_MIN_SECONDS = 10 * 60
+# A level that rose more than this "on battery" had a charger in for a while.
+SLEEP_RISE_TOLERANCE = 0.5
+# A shell that came back this soon after waking can still take the reading
+# for the sleep it missed.
+SLEEP_RECOVER_SECONDS = 120
+# systemd-sleep's journal messages as each sleep operation starts and ends,
+# and how far outside logind's two announcements they may fall.
+SLEEP_START_MESSAGE_ID = "6bbd95ee977941e497c48be27c254128"
+SLEEP_STOP_MESSAGE_ID = "8811e6df2a8e40f58a94cea26f8ebf14"
+SLEEP_JOURNAL_SLACK = 10
+
+
+def sleep_log_path() -> Path:
+    override = os.environ.get("OMAPOWERPLAN_SLEEP_LOG_PATH")
+    if override:
+        return Path(override).expanduser()
+    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
+    return Path(state) / "omapowerplan/sleep.json"
+
+
+def boot_id() -> str:
+    """This boot's id. Hibernation restores it with the rest of the kernel; a
+    computer that started fresh has a new one."""
+    path = diagnostic_path("OMAPOWERPLAN_BOOT_ID_PATH", "/proc/sys/kernel/random/boot_id")
+    return read_attribute(path) or ""
+
+
+def read_number(path: Path) -> int | None:
+    value = read_attribute(path)
+    return int(value) if value is not None and value.isdigit() else None
+
+
+def battery_reading() -> dict[str, Any] | None:
+    """The batteries' charge now, as the kernel reports it: UPower's own level
+    lags behind for a while after waking. The raw sample tells a reading
+    that has not moved since an earlier one."""
+    readings: list[tuple[str, int, int]] = []
+    try:
+        entries = sorted(power_supply_dir().iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        if read_attribute(entry / "type") != "Battery" or read_attribute(entry / "scope") == "Device":
+            continue
+        if read_attribute(entry / "present") == "0":
+            continue
+        for unit in ("energy", "charge"):
+            now, full = read_number(entry / f"{unit}_now"), read_number(entry / f"{unit}_full")
+            if now is not None and full:
+                readings.append((unit, now, full))
+                break
+        else:
+            capacity = read_number(entry / "capacity")
+            if capacity is not None:
+                readings.append(("capacity", capacity, 100))
+    if not readings:
+        return None
+    units = {unit for unit, _, _ in readings}
+    if len(units) == 1:
+        percent = sum(now for _, now, _ in readings) / sum(full for _, _, full in readings) * 100
+    else:
+        percent = sum(now / full * 100 for _, now, full in readings) / len(readings)
+    energy = sum(now for _, now, _ in readings) / 1e6 if units == {"energy"} else None
+    return {
+        "percent": round(min(percent, 100.0), 2),
+        "energy": round(energy, 3) if energy is not None else None,
+        "sample": [now for _, now, _ in readings],
+    }
+
+
+def on_battery_now(fallback: bool | None) -> bool | None:
+    """Whether the computer runs on battery, by the kernel's chargers, which
+    it reads again on waking; the service's answer when it shows none."""
+    power = line_power()
+    return not power["online"] if power["known"] else fallback
+
+
+def sleep_journal(since: float, until: float) -> list[dict[str, Any]]:
+    """systemd-sleep's messages as each sleep operation started and ended,
+    oldest first. Empty when the journal has none: it cannot be read (not in
+    the wheel or systemd-journal group), or has been rotated away."""
+    override = os.environ.get("OMAPOWERPLAN_JOURNAL_PATH")
+    try:
+        if override:
+            text = Path(override).read_text(encoding="utf-8")
+        else:
+            text = subprocess.run(
+                ["journalctl", "--no-pager", "--quiet", "--output=json",
+                 f"--since=@{int(since)}", f"--until=@{int(until) + 1}",
+                 f"MESSAGE_ID={SLEEP_START_MESSAGE_ID}", f"MESSAGE_ID={SLEEP_STOP_MESSAGE_ID}"],
+                check=False, capture_output=True, text=True, timeout=10,
+            ).stdout
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return []
+    events = []
+    for line in text.splitlines():
+        try:
+            entry = json.loads(line)
+            time_us = int(entry["__REALTIME_TIMESTAMP"])
+            priority = int(entry.get("PRIORITY", 6))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        message_id = entry.get("MESSAGE_ID")
+        if message_id not in (SLEEP_START_MESSAGE_ID, SLEEP_STOP_MESSAGE_ID):
+            continue
+        message = entry.get("MESSAGE") if isinstance(entry.get("MESSAGE"), str) else ""
+        # "Performing sleep operation 'hibernate'...": the step that runs, where
+        # SLEEP= can name the whole of suspend-then-hibernate.
+        named = re.search(r"'([a-z-]+)'", message)
+        events.append({
+            "time": time_us / 1e6,
+            "start": message_id == SLEEP_START_MESSAGE_ID,
+            "operation": named.group(1) if named else str(entry.get("SLEEP") or ""),
+            # A sleep that failed is logged as an error.
+            "failed": message_id == SLEEP_STOP_MESSAGE_ID and priority <= 3,
+            "message": message,
+        })
+    return sorted(events, key=lambda event: event["time"])
+
+
+def failure_reason(message: str) -> str:
+    """The cause in systemd-sleep's "Failed to put system to sleep. System
+    resumed again: <cause>"."""
+    cause = message.rsplit(": ", 1)[-1] if ": " in message else message
+    return cause.strip().rstrip(".")
+
+
+def sleep_phases(events: list[dict[str, Any]], start: float, end: float) -> dict[str, Any]:
+    """How the computer slept between logind's two announcements.
+
+    kind: "light" (suspend; hybrid sleep too, which stays in memory unless the
+    power runs out), "hibernate", "both" (suspend-then-hibernate that went on
+    to hibernate, at hibernatedAt), or "unknown" when the journal says
+    nothing. A step counts only if it did not fail: when hibernating fails,
+    systemd suspends again. slept is False when every step failed.
+    """
+    inside = [event for event in events
+              if start - SLEEP_JOURNAL_SLACK <= event["time"] <= end + SLEEP_JOURNAL_SLACK]
+    steps = []
+    for index, event in enumerate(inside):
+        if not event["start"]:
+            continue
+        stop = next((later for later in inside[index + 1:] if not later["start"]), None)
+        steps.append((event["operation"], event["time"], stop is None or not stop["failed"]))
+    done = [(operation, time) for operation, time, ok in steps if ok]
+    hibernated = next((time for operation, time in done if operation == "hibernate"), None)
+    light = any(operation in ("suspend", "hybrid-sleep") for operation, _ in done)
+    if not steps:
+        kind = "unknown"
+    elif hibernated is not None:
+        kind = "both" if light else "hibernate"
+    else:
+        kind = "light"
+    failures = [event for event in inside if not event["start"] and event["failed"]]
+    return {
+        "kind": kind,
+        "hibernatedAt": round(hibernated) if hibernated is not None and light else None,
+        "slept": not steps or bool(done),
+        "failure": failure_reason(failures[-1]["message"]) if failures else None,
+    }
+
+
+def sleep_power(before: bool | None, after: bool | None, rose: bool) -> str:
+    """Where the power came from during a sleep, as far as its two ends tell:
+    "battery" or "ac" throughout, "plugged-in" or "unplugged" on the way,
+    "mixed" when a level that rose on battery shows a charger in for a
+    while, or "unknown"."""
+    if before is None or after is None:
+        return "unknown"
+    if before and after:
+        return "mixed" if rose else "battery"
+    if not before and not after:
+        return "ac"
+    return "plugged-in" if before else "unplugged"
+
+
+def number_or_none(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def sleep_record(pending: dict[str, Any], end: float, reading: dict[str, Any] | None,
+                 phases: dict[str, Any]) -> dict[str, Any]:
+    """One sleep: its two ends, the battery level at each (None when not
+    taken), where the power came from, how it slept, and the rate in % an
+    hour (and watts) over the whole sleep, for one on battery throughout and
+    long enough to tell."""
+    start = float(pending["start"])
+    seconds = max(0.0, end - start)
+    before = number_or_none(pending.get("percent"))
+    after = reading["percent"] if reading else None
+    drop = before - after if before is not None and after is not None else None
+    wake_on_battery = pending.get("wakeOnBattery")
+    power = sleep_power(pending.get("onBattery"), wake_on_battery if isinstance(wake_on_battery, bool) else None,
+                        drop is not None and drop < -SLEEP_RISE_TOLERANCE)
+    rate = watts = None
+    if power == "battery" and drop is not None and seconds >= SLEEP_RATE_MIN_SECONDS:
+        hours = seconds / 3600
+        rate = round(max(0.0, drop) / hours, 2)
+        energy_before = number_or_none(pending.get("energy"))
+        energy_after = number_or_none(reading.get("energy")) if reading else None
+        if energy_before is not None and energy_after is not None:
+            watts = round(max(0.0, energy_before - energy_after) / hours, 2)
+    return {
+        "start": round(start),
+        "end": round(end),
+        "from": before,
+        "to": after,
+        "power": power,
+        "kind": phases["kind"],
+        "hibernatedAt": phases["hibernatedAt"],
+        "rate": rate,
+        "watts": watts,
+    }
+
+
+def load_sleep_log() -> dict[str, Any]:
+    """The plugin's state file. It is ours alone and only a record, so a
+    damaged one starts over."""
+    stored = read_json(sleep_log_path(), {})
+    pending = stored.get("pending")
+    sleeps = stored.get("sleeps")
+    test = stored.get("test")
+    return {
+        "version": 1,
+        "pending": pending if isinstance(pending, dict) and number_or_none(pending.get("start")) is not None else None,
+        "sleeps": [entry for entry in sleeps if isinstance(entry, dict)][-SLEEP_LOG_LIMIT:]
+        if isinstance(sleeps, list) else [],
+        "test": test if isinstance(test, dict) and number_or_none(test.get("at")) is not None else None,
+    }
+
+
+def save_sleep_log(log: dict[str, Any]) -> None:
+    try:
+        atomic_write(sleep_log_path(), log)
+    except OSError as error:
+        raise ConfigError(f"Could not write {sleep_log_path()}: {error}") from error
+
+
+def finish_sleep(log: dict[str, Any], reading: dict[str, Any] | None, now: float) -> None:
+    """Turn the note going into a sleep into a record, with the battery
+    coming out of it (None when it could not be read in time). When the
+    service missed the wake-up, the journal tells when it was."""
+    pending = log.get("pending")
+    log["pending"] = None
+    if not pending:
+        return
+    start = float(pending["start"])
+    events = sleep_journal(start - SLEEP_JOURNAL_SLACK, now + SLEEP_JOURNAL_SLACK)
+    woke = number_or_none(pending.get("woke"))
+    if woke is None:
+        woke = next((event["time"] for event in events
+                     if not event["start"] and not event["failed"] and event["time"] >= start), None)
+    if woke is None:
+        return
+    settle_hibernate_test(log, now, events, woke)
+    phases = sleep_phases(events, start, woke)
+    # Without a battery there is nothing to tell; a sleep that failed never was.
+    if number_or_none(pending.get("percent")) is None or not phases["slept"]:
+        return
+    log["sleeps"] = (log["sleeps"] + [sleep_record(pending, woke, reading, phases)])[-SLEEP_LOG_LIMIT:]
+
+
+# ---------- Testing hibernation ----------
+# A test with no sleep in the journal this long after it is taken as lost:
+# systemctl took it, but the computer never went to sleep, or the journal
+# cannot be read.
+HIBERNATE_TEST_LOST_SECONDS = 120
+
+
+def hibernate_test_result(test: dict[str, Any], events: list[dict[str, Any]], woke: float) -> dict[str, Any]:
+    """What a hibernation test came to, once the computer is back: it
+    hibernated and resumed ("resumed", hibernated True), came back with no
+    word on it in the journal ("resumed", hibernated None), or did not
+    hibernate ("failed", with systemd-sleep's reason when it gave one)."""
+    phases = sleep_phases(events, float(test["at"]), woke)
+    result = {"at": test["at"], "boot": test.get("boot", ""), "resumedAt": round(woke)}
+    if phases["kind"] in ("hibernate", "both"):
+        return {**result, "state": "resumed", "hibernated": True}
+    if phases["kind"] == "unknown":
+        return {**result, "state": "resumed", "hibernated": None}
+    return {**result, "state": "failed", "reason": phases["failure"]}
+
+
+def settle_hibernate_test(log: dict[str, Any], now: float, events: list[dict[str, Any]] | None = None,
+                          woke: float | None = None) -> None:
+    """Settle a test still under way once the computer is back from it. The
+    wake-up is the sleep's, or else the first systemd-sleep reports after
+    the test, failed or not."""
+    test = log.get("test")
+    if not test or test.get("state") != "pending":
+        return
+    at = float(test["at"])
+    if events is None:
+        events = sleep_journal(at - SLEEP_JOURNAL_SLACK, now + SLEEP_JOURNAL_SLACK)
+    if woke is None:
+        woke = next((event["time"] for event in events if not event["start"] and event["time"] >= at), None)
+    if woke is not None and woke >= at:
+        log["test"] = hibernate_test_result(test, events, woke)
+
+
+def refusal_reason(stderr: str, code: int) -> str:
+    """Why systemctl would not hibernate, in its own words, without the
+    "Call to Hibernate failed:" in front."""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if not lines:
+        return f"systemctl exited with {code}."
+    return re.sub(r"^Call to \w+ failed:\s*", "", lines[-1])
+
+
+def test_hibernate(now: float) -> dict[str, Any]:
+    """Hibernate now, to see that this computer comes back from it. It asks
+    the way the plugin asks for every hibernation, systemctl hibernate, so
+    the same checks apply. The attempt is noted first: a computer that never
+    comes back starts fresh, with another boot id, and the service tells it
+    from that when it starts. A refusal is noted with systemctl's reason."""
+    log = load_sleep_log()
+    test = {"at": round(now, 1), "boot": boot_id(), "state": "pending"}
+    log["test"] = test
+    save_sleep_log(log)
+    systemctl = os.environ.get("OMAPOWERPLAN_SYSTEMCTL", "systemctl")
+    try:
+        completed = subprocess.run([systemctl, "hibernate"], check=False, capture_output=True, text=True, timeout=60)
+        reason = refusal_reason(completed.stderr, completed.returncode) if completed.returncode != 0 else None
+    except (OSError, subprocess.SubprocessError) as error:
+        reason = str(error)
+    if reason is not None:
+        log = load_sleep_log()
+        log["test"] = {**test, "state": "refused", "reason": reason}
+        save_sleep_log(log)
+    return log
+
+
+def sleep_log_begin(fallback_on_battery: bool | None, now: float) -> dict[str, Any]:
+    """logind announced a sleep: note the battery going in."""
+    log = load_sleep_log()
+    if log["pending"]:
+        # The last wake-up went unseen (the monitor was restarting): keep
+        # what the journal can tell of that sleep.
+        finish_sleep(log, None, now)
+    reading = battery_reading()
+    log["pending"] = {
+        "start": round(now, 1),
+        "boot": boot_id(),
+        "onBattery": on_battery_now(fallback_on_battery),
+        **({"percent": reading["percent"], "energy": reading["energy"], "sample": reading["sample"]}
+           if reading else {}),
+    }
+    save_sleep_log(log)
+    return log
+
+
+def sleep_log_wake(fallback_on_battery: bool | None, now: float) -> dict[str, Any]:
+    """logind announced the wake-up: note when, and whether a charger is in
+    now, before one plugged in right after waking can blur it. The battery
+    is read later (sleep_log_end)."""
+    log = load_sleep_log()
+    pending = log["pending"]
+    if pending and "woke" not in pending:
+        pending["woke"] = round(now, 1)
+        pending["wakeOnBattery"] = on_battery_now(fallback_on_battery)
+        save_sleep_log(log)
+    return log
+
+
+def sleep_log_end(fallback_on_battery: bool | None, now: float, final: bool) -> dict[str, Any]:
+    """Read the battery coming out of the sleep and keep the record. Right
+    after waking, a battery can still report the charge it had going in: the
+    very same sample after a long sleep on battery is taken for that, and the
+    service asks again later (waiting), unless this is its last try. With a
+    charger in, a level that holds is no surprise."""
+    log = load_sleep_log()
+    pending = log["pending"]
+    if not pending:
+        if log["test"] and log["test"].get("state") == "pending":
+            settle_hibernate_test(log, now)
+            save_sleep_log(log)
+        return {**log, "waiting": False}
+    if "woke" not in pending:
+        pending["woke"] = round(now, 1)
+        pending["wakeOnBattery"] = on_battery_now(fallback_on_battery)
+    reading = battery_reading()
+    stale = (reading is not None and reading["sample"] == pending.get("sample")
+             and pending.get("onBattery") is True and pending.get("wakeOnBattery") is True
+             and float(pending["woke"]) - float(pending["start"]) >= SLEEP_STALE_MIN_SECONDS)
+    if stale and not final:
+        return {**log, "waiting": True}
+    finish_sleep(log, reading, now)
+    save_sleep_log(log)
+    return {**log, "waiting": False}
+
+
+def sleep_log_recover(now: float) -> dict[str, Any]:
+    """At the service's start: settle a note left by a shell that stopped
+    during a sleep or right after it. From another boot, the computer never
+    woke up from that sleep: it started fresh (the battery ran out, or it
+    did not resume). So did a hibernation test from another boot."""
+    log = load_sleep_log()
+    original = json.dumps(log, sort_keys=True)
+    pending = log["pending"]
+    test = log["test"]
+    if test and test.get("state") == "pending" and test.get("boot") and test["boot"] != boot_id():
+        log["test"] = {**test, "state": "no-resume"}
+    if not pending:
+        settle_hibernate_test(log, now)
+    elif pending.get("boot") and pending["boot"] != boot_id() and "woke" not in pending:
+        log["pending"] = None
+        if number_or_none(pending.get("percent")) is not None:
+            record = sleep_record(pending, float(pending["start"]), None,
+                                  {"kind": "no-resume", "hibernatedAt": None})
+            log["sleeps"] = (log["sleeps"] + [{**record, "end": None}])[-SLEEP_LOG_LIMIT:]
+    else:
+        woke = number_or_none(pending.get("woke"))
+        recent = woke is not None and now - woke <= SLEEP_RECOVER_SECONDS
+        finish_sleep(log, battery_reading() if recent else None, now)
+    test = log["test"]
+    if test and test.get("state") == "pending" and now - float(test["at"]) > HIBERNATE_TEST_LOST_SECONDS:
+        log["test"] = {**test, "state": "lost"}
+    if json.dumps(log, sort_keys=True) != original:
+        save_sleep_log(log)
+    return log
+
+
 def main() -> int:
     args = parser().parse_args()
     if args.command == "sleep":
@@ -1459,6 +1900,21 @@ def main() -> int:
             config = set_power_profile(args.source, args.profile)
         elif args.command == "set-keyboard":
             config = set_keyboard(args.level, args.source, current_source(args.current))
+        elif args.command == "sleep-log":
+            now = args.at if args.at is not None else time.time()
+            fallback = None if args.on_battery is None else args.on_battery == "yes"
+            if args.step == "begin":
+                config = sleep_log_begin(fallback, now)
+            elif args.step == "wake":
+                config = sleep_log_wake(fallback, now)
+            elif args.step == "end":
+                config = sleep_log_end(fallback, now, args.final)
+            elif args.step == "recover":
+                config = sleep_log_recover(now)
+            else:
+                config = load_sleep_log()
+        elif args.command == "test-hibernate":
+            config = test_hibernate(time.time())
         else:
             config = set_lid(args.action, args.source, current_source(args.current))
     except ConfigError as error:

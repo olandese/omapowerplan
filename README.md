@@ -218,8 +218,17 @@ terminal. The row also says when it cannot work:
 - on hardware the kernel or Omarchy does not support, such as Apple Silicon;
 - when Omarchy has turned sleep off on the computer.
 
-Test it once from Omarchy's menu (System › Hibernate) before relying on it.
-Some graphics drivers fail to resume.
+**Test it once before relying on it.** Some graphics drivers fail to resume.
+Once hibernation is set up, **Test…** under the grid hibernates right away,
+after asking, the way every hibernation the plan asks for does
+(`systemctl hibernate`). Save your work first. Then the line says how it
+went:
+
+- it hibernated and came back, and when;
+- systemctl refused, and what it said;
+- it did not hibernate, with systemd's reason;
+- it never resumed: the computer started fresh. The attempt is noted before
+  hibernating, so the next start, with a new boot, tells it.
 
 **The choices On battery** (or in the single column, without a battery):
 
@@ -241,6 +250,30 @@ follow it or turn it off:
   still sleeps with suspend-then-hibernate, but tells systemd to start counting
   only once the charger is removed (`HibernateOnACPower=no`). A laptop unplugged
   while asleep then still hibernates instead of running flat.
+
+**What a sleep costs.** To help pick, the panel says under the grid what the
+last sleep cost, and, once a few sleeps on battery tell it, what light sleep
+costs on this laptop:
+
+> Last sleep: 7h 12m, −6% (0.8% an hour).<br>
+> Light sleep uses about 0.8% an hour here (5 sleeps).
+
+At 0.8% an hour a night asleep costs about 6%, and **Low battery** is
+enough; at 3% an hour, a delay of a few hours saves most of the battery.
+Every sleep counts, whoever starts it: Omapowerplan's own, a lid left to
+Omarchy, Suspend from Omarchy's menu.
+
+- A sleep with the charger plugged in or pulled on the way says so, and gets
+  no rate.
+- A sleep shorter than half an hour gets no rate either: batteries report
+  their charge in steps too coarse for that.
+- Suspend-then-hibernate is part light sleep, part hibernation. The panel
+  says when it hibernated ("It hibernated after 2h"), as systemd's journal
+  tells it, and only light sleeps count toward the typical cost. Reading the
+  system journal needs the `wheel` or `systemd-journal` group (Omarchy's user
+  is in `wheel`); without it, the panel says it can't tell.
+- A sleep the laptop never woke from, because the battery ran out or it
+  failed to resume, is noted too: the computer started fresh instead.
 
 Writing the delay is the one step that asks for the administrator password.
 The prompt runs a short fixed script with the system's own tools (`sh`,
@@ -282,6 +315,17 @@ what UPower does on its own: its level and action are read from
     (`systemd-inhibit --list`).
   - Omarchy's Stay Awake pauses the timers.
 - **Hibernate:** see [Hibernation](#hibernation).
+- **Sleeps:** logind announces every sleep and wake-up (`PrepareForSleep`),
+  and Omapowerplan listens with `gdbus monitor`.
+  - Going in, it notes the battery level as the kernel reports it. A delay
+    lock (`systemd-inhibit --mode=delay`, a few seconds at most) holds the
+    sleep back until the note is on disk.
+  - Coming out, it reads the battery 10 seconds after waking, as a battery
+    can report its old charge at first, and again at 30 and 60 seconds while
+    it has not moved.
+  - The last 20 sleeps are kept in `~/.local/state/omapowerplan/sleep.json`,
+    with the last hibernation test. Nothing is installed and nothing runs
+    as root.
 - **Lid:** the lid-close override in `~/.config/hypr/bindings.lua` is installed
   while any column picks an action Omapowerplan handles. If Sandman left its own
   block there, Omapowerplan replaces it.
@@ -340,8 +384,16 @@ omarchy-shell olandese.omapowerplan setBatteryRule high 80 notify  # low, critic
 omarchy-shell olandese.omapowerplan set hibernate low-battery default
 omarchy-shell olandese.omapowerplan applyHibernate                 # write systemd's setting (asks for the password)
 omarchy-shell olandese.omapowerplan setUpHibernation               # Omarchy's hibernation setup, in a terminal
+omarchy-shell olandese.omapowerplan testHibernate                  # hibernate now, to test it (no question asked)
 omarchy-shell olandese.omapowerplan refresh
 ```
+
+`status` also lists the last sleeps, oldest first (`sleeps`: when, the
+battery going in and coming out, `power`, `kind` and `rate` in % an hour),
+and what light sleep typically costs (`lightSleepDrain`). `hibernateTest`
+is the last test: `state` is `pending`, `resumed`, `refused`, `failed`,
+`no-resume` or `lost` (no sleep followed it), with `reason` and `resumedAt`
+when there are.
 
 The panel itself is `olandese.omapowerplan.panel` (`toggle`, `open`, `close`).
 
