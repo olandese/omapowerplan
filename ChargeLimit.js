@@ -96,12 +96,15 @@ function thresholdScript(backend) {
     'case $current in ""|*[!0-9]*) echo "omapowerplan: cannot read $endfile" >&2; exit 3 ;; esac',
     // Some firmware reports no limit as 0.
     'if [ "$current" -eq 0 ]; then current=' + endOff + '; fi',
+    // A refused write ends the script with 1 in every sh: under set -e, bash
+    // exits with 1 and dash with 2 when a redirection fails.
+    'write() { printf \'%s\\n\' "$2" > "$1" || { echo "omapowerplan: could not write $2 to $1" >&2; exit 1; }; }',
     'if [ -n "$startfile" ] && [ "$start" -lt "$current" ]; then',
-    '  printf \'%s\\n\' "$start" > "$startfile"',
-    '  printf \'%s\\n\' "$end" > "$endfile"',
+    '  write "$startfile" "$start"',
+    '  write "$endfile" "$end"',
     'else',
-    '  printf \'%s\\n\' "$end" > "$endfile"',
-    '  if [ -n "$startfile" ]; then printf \'%s\\n\' "$start" > "$startfile"; fi',
+    '  write "$endfile" "$end"',
+    '  if [ -n "$startfile" ]; then write "$startfile" "$start"; fi',
     'fi'
   ])
   return lines.join("\n")
