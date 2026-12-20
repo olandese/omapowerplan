@@ -530,6 +530,17 @@ test("the high rule says when Battery saver already spares the battery", () => {
   assert.equal(powerModel.highRuleNote(100, false, tr), "");
 });
 
+test("folded, Battery saver says what the battery does now", () => {
+  assert.equal(powerModel.saverSummary("threshold", "on", 80, 0, tr), "Charging stops at 80%");
+  assert.equal(powerModel.saverSummary("threshold", "off", 80, 0, tr), "Off: charges to 100%");
+  assert.equal(powerModel.saverSummary("threshold", "once", 80, 0, tr), "Charging to 100% this once");
+  assert.equal(powerModel.saverSummary("kernel", "off", 75, 60, tr), "Charging stops at 75% and starts again below 60%");
+  assert.equal(powerModel.saverSummary("kernel", "off", 80, 85, tr), "Charging stops at 80%");
+  assert.equal(powerModel.saverSummary("", "off", 100, 0, tr), "Off: charges to 100%");
+  assert.equal(powerModel.saverSummary("firmware", "on", 0, 0, tr), "Battery-saving charge mode on");
+  assert.equal(powerModel.saverSummary("firmware", "off", 0, 0, tr), "Off: charges to 100%");
+});
+
 function sleep(hours, from, to, extra) {
   return Object.assign({ start: 1000, end: 1000 + hours * 3600, from: from, to: to,
     power: "battery", kind: "light", hibernatedAt: null, rate: (from - to) / hours, watts: null }, extra || {});

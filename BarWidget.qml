@@ -51,8 +51,8 @@ Panel {
   property string editCell: ""
   property var dropdowns: ({})
 
-  // The panel folds its sections, one open at a time: "history", "plan",
-  // "low" or "" (all folded). Kept while the shell runs. Without a battery
+  // The panel folds its sections, one open at a time: "history", "saver",
+  // "plan", "low" or "" (all folded). Kept while the shell runs. Without a battery
   // there is only the plan, which stays open.
   property string openSection: ""
   // The battery history can be pinned: then it stays open above the folded
@@ -60,6 +60,10 @@ Panel {
   readonly property bool historyPinned: setting("historyPinned", false) === true
   readonly property bool historyOpen: historyPinned || openSection === "history"
   readonly property bool planOpen: !batteryPresent || openSection === "plan"
+  // Battery saver folds when it holds something to change; a sentence alone
+  // stays beside its title.
+  readonly property bool saverFoldable: limitSwitchShown || chargeEditorShown
+  readonly property bool saverOpen: !saverFoldable || openSection === "saver"
   readonly property bool lowOpen: openSection === "low"
 
   function saveSettings(changes) {
@@ -77,6 +81,10 @@ Panel {
         root.focusRow = "section:plan"
         root.focusCol = 0
       }
+    }
+    if (!root.saverOpen && (root.focusRow === "limit" || root.focusRow === "topup" || root.focusRow.indexOf("charge:") === 0)) {
+      root.focusRow = "section:saver"
+      root.focusCol = 0
     }
     if (!root.lowOpen && root.focusRow.indexOf("rule:") === 0) {
       root.focusRow = "section:low"
@@ -732,6 +740,24 @@ Panel {
       .arg(batteryActionLabel(ruleValue(kind, "action")))
   }).join(" · ")
   readonly property string lowWarning: sleepHibernates ? "" : tr("omapowerplan.rules.unwatchedSleep")
+  readonly property string saverSummary: {
+    var end = 0, start = 0
+    if (limitKind === "threshold") {
+      end = Math.round(chargeLimitFraction * 100)
+      start = PowerModel.chargeLimitStart(batteryInfo)
+    } else if (limitKind === "kernel") {
+      end = firmwareLimitEnd
+      start = Number(kernelLimit.start) || 0
+    } else if (chargeActual) {
+      end = Number(chargeActual.end) || 0
+      start = Number(chargeActual.start) || 0
+    }
+    return PowerModel.saverSummary(limitKind, activeChargeLimit, end, start, root.tr, Commons.I18n.formatNumber)
+  }
+  // An unapplied pick, a limit the laptop forgot, or a failure stays in sight.
+  readonly property string saverWarning: chargeLimitError !== "" ? chargeLimitError
+    : (chargePending || chargeNoteTone !== "" ? chargeNote : "")
+  readonly property bool saverUrgent: chargeLimitError !== "" || (!chargePending && chargeNoteTone === "urgent")
 
   // ---------- Keyboard cursor ----------
   function navRows() {
@@ -739,9 +765,10 @@ Panel {
     if (profileChoices.length > 0) rows.push({ id: "profile", count: profileChoices.length })
     // Folded: its header, then the pin. Pinned: the button that unpins it.
     if (batteryPresent) rows.push({ id: "history", count: historyPinned ? 1 : 2 })
-    if (limitSwitchShown) rows.push({ id: "limit", count: 1 })
-    if (batteryPresent && showTopUpButton) rows.push({ id: "topup", count: 1 })
-    if (chargeEditorShown) {
+    if (batteryPresent && saverFoldable) rows.push({ id: "section:saver", count: 1 })
+    if (saverOpen && limitSwitchShown) rows.push({ id: "limit", count: 1 })
+    if (saverOpen && batteryPresent && showTopUpButton) rows.push({ id: "topup", count: 1 })
+    if (saverOpen && chargeEditorShown) {
       rows.push({ id: "charge:end", count: 1 })
       if (chargeStartShown) rows.push({ id: "charge:start", count: 1 })
       if (chargeApplyShown) rows.push({ id: "charge:apply", count: 1 })
@@ -790,6 +817,7 @@ Panel {
       else toggleSection("history")
       return
     }
+    if (focusRow === "section:saver") { toggleSection("saver"); return }
     if (focusRow === "section:plan") { toggleSection("plan"); return }
     if (focusRow === "section:low") { toggleSection("low"); return }
     if (focusRow === "plan:hibernate" && hibernateCanSetUp) { service.setUpHibernation(); return }
@@ -1760,8 +1788,26 @@ Panel {
             width: parent.width
             spacing: Style.space(10)
 
+            FoldHeader {
+              visible: root.saverFoldable
+              width: parent.width
+              title: root.tr("power.batterySaver")
+              summary: root.saverSummary
+              warning: root.saverOpen ? "" : root.saverWarning
+              warningColor: root.saverUrgent ? Commons.Color.urgent : Commons.Color.warning
+              open: root.saverOpen
+              hasCursor: root.hasCursor("section:saver", 0)
+              onToggled: root.toggleSection("saver")
+              onHovered: {
+                root.cursorActive = true
+                root.focusRow = "section:saver"
+                root.focusCol = 0
+              }
+            }
+
             // With nothing to switch, its one sentence sits beside the title when it fits.
             Item {
+              visible: !root.saverFoldable
               width: parent.width
               implicitHeight: Math.max(saverTitle.implicitHeight, saverInline.visible ? saverInline.implicitHeight : 0)
 
@@ -1785,8 +1831,8 @@ Panel {
             }
 
             Column {
-              visible: root.limitSwitchShown || root.showTopUpButton || root.limitDescription !== ""
-                || (root.firmwareLimitText !== "" && !saverInline.visible)
+              visible: root.saverOpen && (root.limitSwitchShown || root.showTopUpButton || root.limitDescription !== ""
+                || (root.firmwareLimitText !== "" && !saverInline.visible))
               width: parent.width
               spacing: Style.spacing.labelGap
 
@@ -1906,7 +1952,7 @@ Panel {
             // (ChargeLimit.js): picked in the lists, written by Apply….
             Column {
               id: chargeEditor
-              visible: root.chargeEditorShown
+              visible: root.saverOpen && root.chargeEditorShown
               width: parent.width
               spacing: Style.space(6)
 
@@ -2003,8 +2049,9 @@ Panel {
               }
             }
 
+            // Folded, the header shows it instead.
             Text {
-              visible: root.chargeLimitError !== ""
+              visible: root.saverOpen && root.chargeLimitError !== ""
               text: root.chargeLimitError
               textFormat: Text.PlainText
               color: Commons.Color.urgent

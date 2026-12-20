@@ -93,11 +93,12 @@ To open the panel from a key instead, bind
 
 ### The panel
 
-The panel stays short. The battery history, the power plan and the battery
-rules fold away, one open at a time: click a section's header to open or close
-it. Each folded section says in a line what it holds: the plan, for instance,
-says what applies right now ("Now plugged in: Performance · Lock 5 min · Sleep
-Off"). A problem stays in sight on its header, such as a sleep nothing watches
+The panel stays short. The battery history, Battery saver, the power plan and
+the battery rules fold away, one open at a time: click a section's header to
+open or close it. Each folded section says in a line what it holds: Battery
+saver, for instance, says where charging stops ("Charging stops at 80%"), and
+the plan what applies right now ("Now plugged in: Performance · Lock 5 min ·
+Sleep Off"). A problem stays in sight on its header, such as a sleep nothing watches
 or a setting that failed. **Pin** keeps the battery history open above the
 others; the pin is saved with the widget's bar entry, like the percentage.
 

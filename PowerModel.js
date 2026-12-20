@@ -167,6 +167,24 @@ function highRuleNote(limitPercent, modeOn, tr, fmt) {
   return modeOn ? t("omapowerplan.rules.high.mode") : ""
 }
 
+// The line under Battery saver's header when it is folded: what the battery
+// does now. kind is the panel's limitKind ("threshold", "firmware", "kernel"
+// or "" when only the editor knows the numbers), active Omarchy's switch
+// ("on", "once" or "off"), end and start the percentages in force (0 for none).
+function saverSummary(kind, active, end, start, tr, fmt) {
+  var t = typeof tr === "function" ? tr : function(key) { return key }
+  var f = typeof fmt === "function" ? fmt : function(v) { return String(v) }
+  if (active === "once") return t("omapowerplan.saver.summary.once")
+  if (kind === "firmware") return t(active === "on" ? "omapowerplan.saver.summary.mode" : "omapowerplan.saver.summary.off")
+  var stop = Math.round(Number(end))
+  if (kind === "threshold" && active !== "on") stop = 0
+  if (!(stop > 0 && stop < 100)) return t("omapowerplan.saver.summary.off")
+  var from = Math.round(Number(start))
+  return from > 0 && from < stop
+    ? t("omapowerplan.saver.summary.range").replace("%1", f(stop) + "%").replace("%2", f(from) + "%")
+    : t("omapowerplan.saver.summary.stop").replace("%1", f(stop) + "%")
+}
+
 function formatSleepShort(batteryInfo, fmt) {
   var info = batteryInfo || {}
   if (!info.sleep_duration) return ""
@@ -349,6 +367,7 @@ if (typeof module !== "undefined") {
     chargeLimitFraction: chargeLimitFraction,
     chargeLimitLabel: chargeLimitLabel,
     highRuleNote: highRuleNote,
+    saverSummary: saverSummary,
     formatSleepShort: formatSleepShort,
     formatSleepTooltip: formatSleepTooltip,
     isLowS0ix: isLowS0ix,
