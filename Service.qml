@@ -160,6 +160,8 @@ Item {
   // it is read 10 s after, and again at 30 s and 60 s while it has not moved.
   property int wakeReads: 0
   readonly property var wakeReadDelays: [10000, 20000, 30000]
+  // From the Test… button until the test has an outcome (sleepLog.test).
+  property bool hibernateTesting: false
 
   function profileFor(source) {
     var stored = source === "battery" ? storedBatteryProfile : storedAcProfile
@@ -294,6 +296,24 @@ Item {
       if (root.sleepLogWaiting && root.wakeReads < root.wakeReadDelays.length) readAfterWakeLater()
       else root.wakeReads = 0
     }
+    // A test ends with systemctl's refusal, or once the computer is back.
+    var test = root.sleepLog ? root.sleepLog.test : null
+    if (step === "test") hibernateTestTimeout.restart()
+    if (root.hibernateTesting && step !== "" && (step === "settle" || !(test && test.state === "pending"))) {
+      root.hibernateTesting = false
+      hibernateTestTimeout.stop()
+    }
+  }
+
+  // Hibernate now, to see that this computer comes back from it: the same
+  // request as the lid's and the critical battery's Hibernate, after the same
+  // check. The helper notes the attempt first, so a computer that never
+  // comes back is told at the next start (omapowerplan.py test-hibernate).
+  function testHibernate() {
+    if (!root.engine || !root.hibernateAvailable || root.hibernateTesting) return false
+    root.hibernateTesting = true
+    runSleepLog(["test-hibernate"], "test")
+    return true
   }
 
   // The service's power source goes along for a computer whose kernel shows
@@ -313,6 +333,7 @@ Item {
       }
       root.sleeping = true
       root.sleepingSince = Date.now()
+      hibernateTestTimeout.stop()
       runSleepLog(sleepLogArguments("begin"), "begin")
       return
     }
@@ -1071,6 +1092,15 @@ Item {
     onTriggered: root.readAfterWake()
   }
 
+  // A test systemctl took but no sleep followed: the helper looks in the
+  // journal, in case the monitor missed it, and else calls the test lost.
+  Timer {
+    id: hibernateTestTimeout
+    interval: 150000
+    repeat: false
+    onTriggered: if (!root.sleeping) root.runSleepLog(["sleep-log", "recover"], "settle")
+  }
+
   IpcHandler {
     target: "olandese.omapowerplan"
     enabled: root.engine
@@ -1102,6 +1132,10 @@ Item {
         // The last sleeps, oldest first, and what light sleep typically costs.
         sleeps: root.sleepLog ? root.sleepLog.sleeps : [],
         lightSleepDrain: Model.lightSleepDrain(root.sleepLog ? root.sleepLog.sleeps : []),
+        // The last hibernation test: state "pending", "resumed", "refused",
+        // "failed", "no-resume" or "lost".
+        hibernateTest: root.sleepLog ? root.sleepLog.test : null,
+        hibernateTesting: root.hibernateTesting,
         idle: idleMonitor.isIdle,
         sessionLocked: root.sessionLocked,
         stayAwake: root.stayAwake,
@@ -1135,5 +1169,7 @@ Item {
     // Write systemd's sleep settings for the plan (asks for the password).
     function applyHibernate(): bool { return root.applySleepConfig() }
     function setUpHibernation(): bool { return root.setUpHibernation() }
+    // Hibernate now, to test it; status() then says how it went.
+    function testHibernate(): bool { return root.testHibernate() }
   }
 }

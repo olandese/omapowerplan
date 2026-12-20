@@ -877,7 +877,7 @@ def slept(operation, start, end, failure=None):
     return entries
 
 
-class SleepLogTest(unittest.TestCase):
+class SleepLogFixture(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         base = Path(self.temporary.name)
@@ -935,6 +935,8 @@ class SleepLogTest(unittest.TestCase):
         self.set_energy(energy_after)
         return self.step("end", T0 + seconds + 10)
 
+
+class SleepLogTest(SleepLogFixture):
     def test_a_light_sleep_on_battery_gets_its_cost_and_rate(self):
         log = self.sleep_through(7 * 3600 + 12 * 60, 55.5)
         self.assertIsNone(log["pending"])
@@ -1129,8 +1131,110 @@ class SleepLogTest(unittest.TestCase):
         self.assertEqual(record["power"], "unknown")
 
     def test_recover_with_nothing_pending_changes_nothing(self):
-        self.assertEqual(self.step("recover", T0), {"version": 1, "pending": None, "sleeps": []})
+        self.assertEqual(self.step("recover", T0), {"version": 1, "pending": None, "sleeps": [], "test": None})
         self.assertFalse(self.log.exists())
+
+
+class HibernateTestTest(SleepLogFixture):
+    """The Test… button: hibernate now, and say what happened. systemctl is a
+    fake that notes what it was asked; nothing hibernates."""
+
+    def setUp(self):
+        super().setUp()
+        base = Path(self.temporary.name)
+        self.snapshot = base / "log-when-asked.json"
+        self.asked = base / "systemctl-arguments"
+        self.systemctl = base / "systemctl"
+        self.fake_systemctl(0)
+        self.environment["OMAPOWERPLAN_SYSTEMCTL"] = str(self.systemctl)
+
+    def fake_systemctl(self, code, stderr=""):
+        self.systemctl.write_text(
+            "#!/bin/sh\n"
+            f'cp "$OMAPOWERPLAN_SLEEP_LOG_PATH" "{self.snapshot}"\n'
+            f'echo "$@" > "{self.asked}"\n'
+            f"printf '%s' '{stderr}' >&2\n"
+            f"exit {code}\n",
+            encoding="utf-8",
+        )
+        self.systemctl.chmod(0o755)
+
+    def run_test_hibernate(self):
+        completed = subprocess.run(
+            ["python3", str(HELPER), "test-hibernate"],
+            env=self.environment, check=True, text=True, capture_output=True,
+        )
+        return json.loads(completed.stdout)["test"]
+
+    def test_the_attempt_is_on_disk_before_systemctl_hibernates(self):
+        test = self.run_test_hibernate()
+        self.assertEqual(self.asked.read_text(encoding="utf-8").strip(), "hibernate")
+        noted = json.loads(self.snapshot.read_text(encoding="utf-8"))["test"]
+        self.assertEqual(noted, test)
+        self.assertEqual(test["state"], "pending")
+        self.assertEqual(test["boot"], "first-boot")
+
+    def test_a_refusal_says_why(self):
+        self.fake_systemctl(1, "Call to Hibernate failed: Not enough suitable swap space for hibernation available.")
+        test = self.run_test_hibernate()
+        self.assertEqual(test["state"], "refused")
+        self.assertEqual(test["reason"], "Not enough suitable swap space for hibernation available.")
+        self.assertEqual(json.loads(self.log.read_text(encoding="utf-8"))["test"], test)
+
+    def test_a_refusal_without_words_gives_the_exit_code(self):
+        self.fake_systemctl(4)
+        self.assertEqual(self.run_test_hibernate()["reason"], "systemctl exited with 4.")
+
+    def hibernate_and_wake(self, journal, after=3600):
+        at = self.run_test_hibernate()["at"]
+        self.step("begin", at + 1)
+        self.set_journal(journal(at))
+        self.step("wake", at + after)
+        self.set_energy(59.9)
+        return at, self.step("end", at + after + 10)
+
+    def test_it_resumed_fine(self):
+        at, log = self.hibernate_and_wake(lambda at: slept("hibernate", at + 3, at + 3599))
+        self.assertEqual(log["test"]["state"], "resumed")
+        self.assertIs(log["test"]["hibernated"], True)
+        self.assertEqual(log["test"]["resumedAt"], round(at + 3600))
+        self.assertEqual(log["sleeps"][-1]["kind"], "hibernate")
+
+    def test_hibernation_that_failed_says_why(self):
+        _, log = self.hibernate_and_wake(lambda at: slept("hibernate", at + 3, at + 8, "Device or resource busy"), 9)
+        self.assertEqual(log["test"]["state"], "failed")
+        self.assertEqual(log["test"]["reason"], "Device or resource busy")
+
+    def test_without_the_journal_it_came_back_but_cannot_say_it_hibernated(self):
+        _, log = self.hibernate_and_wake(lambda at: [])
+        self.assertEqual(log["test"]["state"], "resumed")
+        self.assertIsNone(log["test"]["hibernated"])
+
+    def test_it_never_resumed_when_the_computer_started_fresh(self):
+        at = self.run_test_hibernate()["at"]
+        self.step("begin", at + 1)
+        self.boot.write_text("second-boot\n", encoding="utf-8")
+        log = self.step("recover", at + 600)
+        self.assertEqual(log["test"]["state"], "no-resume")
+        self.assertEqual(log["test"]["at"], at)
+        self.assertEqual(log["sleeps"][-1]["kind"], "no-resume")
+
+    def test_a_shell_restarted_after_resuming_still_learns_the_result(self):
+        at = self.run_test_hibernate()["at"]
+        self.set_journal(slept("hibernate", at + 3, at + 1800))
+        log = self.step("recover", at + 1900)
+        self.assertEqual(log["test"]["state"], "resumed")
+        self.assertIs(log["test"]["hibernated"], True)
+
+    def test_a_test_with_no_trace_is_lost_once_the_shell_restarted(self):
+        at = self.run_test_hibernate()["at"]
+        self.assertEqual(self.step("recover", at + 30)["test"]["state"], "pending")
+        self.assertEqual(self.step("recover", at + 600)["test"]["state"], "lost")
+
+    def test_a_test_whose_sleep_note_was_missed_is_settled_on_waking(self):
+        at = self.run_test_hibernate()["at"]
+        self.set_journal(slept("hibernate", at + 3, at + 1800))
+        self.assertEqual(self.step("end", at + 1810)["test"]["state"], "resumed")
 
 
 if __name__ == "__main__":
