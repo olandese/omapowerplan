@@ -4,81 +4,23 @@ One battery icon in the Omarchy bar that does the job of two: Omarchy's Power
 panel, plus a power plan for the idle timers, the lid and the power profile,
 set separately for **on battery** and **plugged in**, the way Windows does it.
 
-<img src="preview.png" alt="The Omapowerplan panel: battery, power profile, the pinned battery history, battery saver, and the power plan and low-battery rules folded to one line each" width="400">
+<p align="center">
+  <img src="preview.png" alt="The Omapowerplan panel: battery, power profile, the pinned battery history, battery saver, and the power plan and low-battery rules folded to one line each" width="420">
+</p>
 
-The panel stays short. The battery history, the power plan and the low-battery
-rules fold away, one open at a time, and each folded section says in a line
-what it holds: the plan, for instance, says what applies right now ("Now
-plugged in: Performance · Lock 5 min · Sleep Off"). A problem stays in sight on
-its header, such as a sleep nothing watches or a setting that failed. **Pin**
-keeps the battery history open above the others; the pin is saved with the
-widget's bar entry, like the percentage.
+- **Battery:** charge, time left, health, the last 24 hours and the charge
+  limit, as in Omarchy's own Power panel.
+- **Power plan:** power profile, screensaver, displays off, lock, sleep,
+  hibernate and lid closed, each set for on battery and for plugged in. When
+  you plug in or unplug, the plan switches over at once.
+- **When the battery is low:** notify you, switch to Power-saver, sleep,
+  hibernate or shut down, at the levels you choose.
+- **One widget instead of two:** it replaces Omarchy's Power widget and
+  [Sandman](https://github.com/lgse/sandman), and keeps your Sandman timers.
 
-- **Battery:** the header, charge bar, stats, 24-hour history and charge limit,
-  as in Omarchy's own Power panel. The **Battery saver** switch says what it
-  does on your laptop, which depends on the hardware:
-  - **A percentage limit** Omarchy can read: "Charge to only 80%", with a line
-    for what On, Off and "Top up to 100% once" do.
-  - **Only a firmware charge mode** (UPower's "firmware" mode, no percentage
-    visible): the switch is called a battery-saving charge mode, and says that
-    the firmware decides how the battery charges.
-  - **A percentage limit only the kernel shows** (ThinkPads with
-    `charge_stop_threshold`): Omarchy's switch does not control it, so the
-    panel shows the limit instead of the switch ("The laptop's firmware stops
-    charging at 80%"), marks it on the charge bar, counts **Time to 80%**
-    while charging, and says **Holding at 80%** once there. If the firmware
-    mode behind Omarchy's switch is on, the switch stays, so it can be turned
-    off.
-- **Power profile:** a quick picker to change the profile for now. It
-  leaves the plan alone: the plan takes over again when you plug in or unplug,
-  and until then the panel says which profile the plan uses. Middle-click the bar icon
-  to step through the profiles without opening the panel; right-click shows
-  or hides the percentage.
-- **Power plan:** a grid with a column per power source, **On battery** and
-  **Plugged in**, like Windows' power settings. Its rows are Power profile,
-  Screensaver, Displays off, Lock, Sleep, Hibernate and Lid closed.
-  - Every cell shows what applies on that source. A computer without a battery
-    gets a single column.
-  - **Custom…** turns the cell into a text box: type the time (`45` is
-    minutes; `1:30`, `1h30`, `90m` and `30s` work too), Enter sets it, Esc or a
-    click elsewhere leaves the cell as it was.
-  - **Displays off** offers only the times before the lock screen turns the
-    displays off itself: Omarchy's lock does that 5 seconds after locking, and
-    Lock Screen Explorer after its own delay. Past that, the cell reads **With
-    the lock (…)** and names when they go off.
-  - **Lid closed** can be left to Omarchy, and the cell then says what Omarchy
-    does on that source, read from logind's `HandleLidSwitch` settings: on a
-    stock Omarchy 4.6 laptop **Omarchy: sleep** on battery and **Omarchy: lock
-    only** plugged in (Omarchy locks first, unless passwordless login is on).
-    The other choices (Sleep, Hibernate, Displays off, Nothing) are Omapowerplan's
-    own.
-  - Docked with an external screen, the **Plugged in** choice applies too, as
-    in Windows: Omarchy's choice, Nothing and Displays off leave clamshell mode
-    (only the laptop screen goes off), while Sleep and Hibernate still act. A
-    line under the grid says which, in the warning colour for the second.
-  - The column for the source in use has its heading in bold, and the
-    section's own line says what applies right now.
-  - When you plug in or unplug, the timers switch over at once.
-- **When the battery is low:** choose a level and what happens there.
-  - Low battery (5–80%) can do nothing, notify you, switch to Power-saver, or
-    both.
-  - Critical battery (3–30%) can do nothing, notify you, sleep, hibernate or
-    shut down.
-
-## Thanks
-
-Omapowerplan is built on other people's work:
-
-- **[Sandman](https://github.com/lgse/sandman)** by Pierre Berube is where the
-  idle engine comes from: the timers, the lid handling, the sleep-inhibitor
-  check, writing systemd's hibernate delay and the bridge for replacement bars.
-  Omapowerplan adds
-  the per-source plan, the power profiles and the low-battery rules.
-- **[Omarchy](https://github.com/omacom/omarchy)** by David Heinemeier Hansson
-  supplies the battery half of the panel and its translations: the panel is
-  Omarchy's Power panel.
-
-Both are MIT licensed; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[Install](#install) · [Using it](#using-it) · [Hibernation](#hibernation) ·
+[How it works](#how-it-works) · [Command line](#command-line) ·
+[Removing it](#removing-it) · [Thanks](#thanks)
 
 ## Install
 
@@ -104,49 +46,136 @@ Then remove the Power and Sandman widgets from the bar (Setup › Bar).
 Made and tested on Omarchy 4.6. Nothing else has to be installed by hand:
 what it uses comes with Omarchy (Python 3, UPower, power-profiles-daemon,
 systemd-logind, Hyprland, and polkit's `pkexec` for the one root step of
-setting up hibernation). For hibernation itself, see below.
+setting up hibernation). For hibernation itself, see [below](#hibernation).
 
 If `~/.config/omarchy/omapowerplan.json` does not exist yet, Omapowerplan starts from
 Sandman's `~/.config/omarchy/sandman.json`, so your timers carry over. Your
 power profiles carry over too, since Omapowerplan uses the ones Omarchy already
 keeps per source.
 
-## How it works
+To update it later:
 
-- **Settings:** stored in `~/.config/omarchy/omapowerplan.json`.
-  - The top-level values apply on both sources.
-  - `ac` and `battery` hold only the settings that differ on that source. A
-    value set the same on both is stored once, at the top level.
-  - `lowBattery` and `criticalBattery` hold the two rules.
-- **Screensaver and Lock:** these are Omarchy's own timers. Omapowerplan writes the
-  values for the source in use to `~/.config/omarchy/shell.json`, and rewrites
-  them when the source changes.
-- **Displays off, Sleep, Hibernate and Lid:** Omapowerplan runs these itself, as
-  Sandman does.
-  - Sleep backs off while a program holds a sleep inhibitor
-    (`systemd-inhibit --list`).
-  - Omarchy's Stay Awake pauses the timers.
-- **Hibernate:** see [Hibernation](#hibernation).
-- **Lid:** the lid-close override in `~/.config/hypr/bindings.lua` is installed
-  while any column picks an action Omapowerplan handles. If Sandman left its own
-  block there, Omapowerplan replaces it.
-- **Power profiles:** these are Omarchy's: it keeps one per source in
-  `~/.local/state/omarchy/powerprofiles/` and switches when you plug in or
-  unplug. Picking a profile in the plan for the source in use applies it at
-  once; the quick picker only switches, without saving.
-- **Power source:** UPower's, with one check of its own. Some firmware never
-  tells UPower that the charger was pulled while the computer was asleep, so
-  it keeps saying "plugged in". While the battery discharges and UPower says
-  plugged in, Omapowerplan asks the kernel (`/sys/class/power_supply`) every 30
-  seconds and, when no charger is online, uses the battery plan and switches
-  to the battery's profile itself.
-- **Low battery:** each rule acts once per discharge, and plugging in resets
-  it. The critical rule acts only when the level drops past it, never at
-  startup.
-  - **Switch to Power-saver** lasts until you plug in, when Omarchy switches to
-    the Plugged in profile.
-  - Omarchy's own warning at 10% and UPower's last-resort action at 2% stay as
-    they are.
+```sh
+omarchy plugin update olandese.omapowerplan
+```
+
+## Using it
+
+### The bar icon
+
+<img src="screenshots/bar.png" alt="The right end of the Omarchy bar: the Omapowerplan battery icon, charging, with the percentage beside it" width="230">
+
+The icon shows the charge, and a bolt while charging.
+
+| On the icon  | What it does                                                |
+| ------------ | ----------------------------------------------------------- |
+| Click        | Opens or closes the panel                                   |
+| Middle-click | Steps to the next power profile, without opening the panel  |
+| Right-click  | Shows or hides the percentage beside the icon               |
+
+To open the panel from a key instead, bind
+`omarchy-shell olandese.omapowerplan.panel toggle` in your Hyprland bindings.
+
+### The panel
+
+The panel stays short. The battery history, the power plan and the low-battery
+rules fold away, one open at a time: click a section's header to open or close
+it. Each folded section says in a line what it holds: the plan, for instance,
+says what applies right now ("Now plugged in: Performance · Lock 5 min · Sleep
+Off"). A problem stays in sight on its header, such as a sleep nothing watches
+or a setting that failed. **Pin** keeps the battery history open above the
+others; the pin is saved with the widget's bar entry, like the percentage.
+
+Everything in the panel works from the keyboard too:
+
+| Key                            | What it does                                                        |
+| ------------------------------ | ------------------------------------------------------------------- |
+| Arrow keys, or `h` `j` `k` `l` | Move between rows and cells; the first press shows where you are    |
+| Enter or Space                 | Open or close a section, press a button, or open a cell's choices   |
+| Enter, in a list of choices    | Pick the highlighted choice                                         |
+| Esc                            | Close the list of choices without picking, or else close the panel  |
+| Tab, Shift+Tab                 | Move to the next or previous panel in the same part of the bar      |
+
+### Battery and Battery saver
+
+The header, charge bar, stats, 24-hour history and charge limit are Omarchy's
+own Power panel. The **Battery saver** switch says what it does on your
+laptop, which depends on the hardware:
+
+- **A percentage limit** Omarchy can read: "Charge to only 80%", with a line
+  for what On, Off and "Top up to 100% once" do.
+- **Only a firmware charge mode** (UPower's "firmware" mode, no percentage
+  visible): the switch is called a battery-saving charge mode, and says that
+  the firmware decides how the battery charges.
+- **A percentage limit only the kernel shows** (ThinkPads with
+  `charge_stop_threshold`): Omarchy's switch does not control it, so the
+  panel shows the limit instead of the switch ("The laptop's firmware stops
+  charging at 80%", as in the picture at the top), marks it on the charge bar,
+  counts **Time to 80%** while charging, and says **Holding at 80%** once
+  there. If the firmware mode behind Omarchy's switch is on, the switch stays,
+  so it can be turned off.
+
+### Power profile
+
+The three buttons under the battery are a quick picker to change the profile
+for now. It leaves the plan alone: the plan takes over again when you plug in
+or unplug, and until then the panel says which profile the plan uses.
+Middle-clicking the bar icon does the same without opening the panel.
+
+### Power plan
+
+<img src="screenshots/power-plan.png" alt="The Power plan section unfolded: a grid with an On battery and a Plugged in column, and rows for Power profile, Screensaver, Displays off, Lock, Sleep, Hibernate and Lid closed" width="520">
+
+A grid with a column per power source, **On battery** and **Plugged in**, like
+Windows' power settings. Its rows are Power profile, Screensaver, Displays
+off, Lock, Sleep, Hibernate and Lid closed.
+
+- Every cell shows what applies on that source. A computer without a battery
+  gets a single column.
+- The column for the source in use has its heading in bold (above, the laptop
+  is plugged in), and the section's own line says what applies right now.
+- When you plug in or unplug, the timers switch over at once.
+
+To change a setting, click its cell (or move to it and press Enter) and pick
+from the list:
+
+<img src="screenshots/plan-dropdown.png" alt="The Sleep cell under On battery opened, offering Off, 15 min, 30 min, 1 hour, 2 hours and Custom…" width="520">
+
+- **Custom…** turns the cell into a text box: type the time (`45` is
+  minutes; `1:30`, `1h30`, `90m` and `30s` work too), Enter sets it, Esc or a
+  click elsewhere leaves the cell as it was.
+- **Displays off** offers only the times before the lock screen turns the
+  displays off itself: Omarchy's lock does that 5 seconds after locking, and
+  Lock Screen Explorer after its own delay. Past that, the cell reads **With
+  the lock (…)** and names when they go off.
+- **Hibernate** needs the computer set up for it first, and has choices of
+  its own: see [Hibernation](#hibernation).
+- **Lid closed** can be left to Omarchy, and the cell then says what Omarchy
+  does on that source, read from logind's `HandleLidSwitch` settings: on a
+  stock Omarchy 4.6 laptop **Omarchy: sleep** on battery and **Omarchy: lock
+  only** plugged in (Omarchy locks first, unless passwordless login is on).
+  The other choices (Sleep, Hibernate, Displays off, Nothing) are Omapowerplan's
+  own.
+- Docked with an external screen, the **Plugged in** choice applies too, as
+  in Windows: Omarchy's choice, Nothing and Displays off leave clamshell mode
+  (only the laptop screen goes off), while Sleep and Hibernate still act. A
+  line under the grid says which, in the warning colour for the second.
+
+### When the battery is low
+
+<img src="screenshots/low-battery.png" alt="The When the battery is low section unfolded: Low battery at 20% switches to Power-saver and notifies, Critical battery at 5% hibernates, with notes underneath on what covers the time asleep" width="520">
+
+Choose a level and what happens there:
+
+- **Low battery** (5–80%) can do nothing, notify you, switch to Power-saver,
+  or both. Power-saver lasts until you plug in.
+- **Critical battery** (3–30%) can do nothing, notify you, sleep, hibernate
+  or shut down.
+
+Each rule acts once each time the battery runs down, and only while the
+computer is awake. The lines under the rules say what covers the time it
+sleeps; in the picture, the warning in yellow says that nothing does yet,
+and how to change that (see [Hibernation](#hibernation)).
 
 ## Hibernation
 
@@ -211,6 +240,43 @@ Omarchy's menu. The panel says under the rules whether sleep is covered, and
 what UPower does on its own: its level and action are read from
 `/etc/UPower/UPower.conf` and its drop-ins.
 
+## How it works
+
+- **Settings:** stored in `~/.config/omarchy/omapowerplan.json`.
+  - The top-level values apply on both sources.
+  - `ac` and `battery` hold only the settings that differ on that source. A
+    value set the same on both is stored once, at the top level.
+  - `lowBattery` and `criticalBattery` hold the two rules.
+- **Screensaver and Lock:** these are Omarchy's own timers. Omapowerplan writes the
+  values for the source in use to `~/.config/omarchy/shell.json`, and rewrites
+  them when the source changes.
+- **Displays off, Sleep, Hibernate and Lid:** Omapowerplan runs these itself, as
+  Sandman does.
+  - Sleep backs off while a program holds a sleep inhibitor
+    (`systemd-inhibit --list`).
+  - Omarchy's Stay Awake pauses the timers.
+- **Hibernate:** see [Hibernation](#hibernation).
+- **Lid:** the lid-close override in `~/.config/hypr/bindings.lua` is installed
+  while any column picks an action Omapowerplan handles. If Sandman left its own
+  block there, Omapowerplan replaces it.
+- **Power profiles:** these are Omarchy's: it keeps one per source in
+  `~/.local/state/omarchy/powerprofiles/` and switches when you plug in or
+  unplug. Picking a profile in the plan for the source in use applies it at
+  once; the quick picker only switches, without saving.
+- **Power source:** UPower's, with one check of its own. Some firmware never
+  tells UPower that the charger was pulled while the computer was asleep, so
+  it keeps saying "plugged in". While the battery discharges and UPower says
+  plugged in, Omapowerplan asks the kernel (`/sys/class/power_supply`) every 30
+  seconds and, when no charger is online, uses the battery plan and switches
+  to the battery's profile itself.
+- **Low battery:** each rule acts once per discharge, and plugging in resets
+  it. The critical rule acts only when the level drops past it, never at
+  startup.
+  - **Switch to Power-saver** lasts until you plug in, when Omarchy switches to
+    the Plugged in profile.
+  - Omarchy's own warning at 10% and UPower's last-resort action at 2% stay as
+    they are.
+
 ## Command line
 
 Omapowerplan answers on the shell's IPC target `olandese.omapowerplan`:
@@ -253,3 +319,18 @@ npm test        # node --test test/ && python3 -m unittest discover -s test -p '
 omarchy plugin validate .
 omarchy agent look plugin .
 ```
+
+## Thanks
+
+Omapowerplan is built on other people's work:
+
+- **[Sandman](https://github.com/lgse/sandman)** by Pierre Berube is where the
+  idle engine comes from: the timers, the lid handling, the sleep-inhibitor
+  check, writing systemd's hibernate delay and the bridge for replacement bars.
+  Omapowerplan adds
+  the per-source plan, the power profiles and the low-battery rules.
+- **[Omarchy](https://github.com/omacom/omarchy)** by David Heinemeier Hansson
+  supplies the battery half of the panel and its translations: the panel is
+  Omarchy's Power panel.
+
+Both are MIT licensed; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
