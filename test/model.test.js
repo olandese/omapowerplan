@@ -411,3 +411,16 @@ test("the bar's watts keep two digits' room, and the percentage stays next to th
   assert.equal(powerModel.barLabelText("both", "80%", ""), "80%");
   assert.equal(powerModel.barLabelText("power", "80%", ""), "");
 });
+
+test("charge cycles show only as a real count", () => {
+  const cycles = (raw) => powerModel.chargeCycles(powerModel.parseKeyValue(raw));
+  assert.equal(cycles("percentage\t80%\nhealth\t99%\ncycles\t80\nlimit_supported\t1\n"), 80);
+  assert.equal(cycles("cycles\t1\n"), 1);
+  // What laptops without a count report: 0, -1, an empty line or nothing.
+  assert.equal(cycles("cycles\t0\n"), 0);
+  assert.equal(cycles("cycles\t-1\n"), 0);
+  assert.equal(cycles("cycles\t\n"), 0);
+  assert.equal(cycles("percentage\t80%\n"), 0);
+  assert.equal(cycles("cycles\tunknown\n"), 0);
+  assert.equal(powerModel.chargeCycles(null), 0);
+});

@@ -111,8 +111,11 @@ Everything in the panel works from the keyboard too:
 ### Battery and Battery saver
 
 The header, charge bar, stats, 24-hour history and charge limit are Omarchy's
-own Power panel. The **Battery saver** switch says what it does on your
-laptop, which depends on the hardware:
+own Power panel. The stats add the battery's **Charge cycles**, when the
+laptop keeps a count: many report 0 or nothing, and then the line stays out.
+
+The **Battery saver** switch says what it does on your laptop, which depends
+on the hardware:
 
 - **A percentage limit** Omarchy can read: "Charge to only 80%", with a line
   for what On, Off and "Top up to 100% once" do.

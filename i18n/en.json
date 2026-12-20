@@ -141,6 +141,7 @@
   "omapowerplan.firmwareLimit": "The laptop's firmware stops charging at %1.",
   "omapowerplan.firmwareLimitRange": "The laptop's firmware stops charging at %1 and starts again below %2.",
   "omapowerplan.timeTo": "Time to %1",
+  "omapowerplan.chargeCycles": "Charge cycles",
   "omapowerplan.limit.threshold.on": "Charging stops at %1 to spare the battery.",
   "omapowerplan.limit.threshold.off": "Off: the battery charges to 100%.",
   "omapowerplan.limit.threshold.once": "Charging to 100% this once; the limit comes back after.",

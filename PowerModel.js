@@ -170,6 +170,14 @@ function isLowS0ix(batteryInfo) {
   return !isNaN(n) && n < 80
 }
 
+// The battery's charge cycles, or 0 when the hardware keeps no count: many
+// laptops report 0 or -1, or nothing at all. omarchy-battery-status passes
+// on the kernel's cycle_count, the number UPower reads too.
+function chargeCycles(batteryInfo) {
+  var count = Number((batteryInfo || {}).cycles)
+  return count > 0 && Math.floor(count) === count ? count : 0
+}
+
 // What shows beside the bar icon, in the order a right-click steps through
 // them: nothing ("icon"), the percentage, the power draw ("power"), or both.
 var barLabels = ["icon", "percentage", "power", "both"]
@@ -320,6 +328,7 @@ if (typeof module !== "undefined") {
     formatSleepShort: formatSleepShort,
     formatSleepTooltip: formatSleepTooltip,
     isLowS0ix: isLowS0ix,
+    chargeCycles: chargeCycles,
     barLabels: barLabels,
     barLabel: barLabel,
     nextBarLabel: nextBarLabel,

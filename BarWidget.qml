@@ -1140,6 +1140,13 @@ Panel {
                   label: root.tr("power.batteryHealth")
                   value: root.reading(root.batteryInfo.health)
                 }
+                InfoPair {
+                  // Only a real count: many batteries report 0, -1 or none.
+                  readonly property int cycles: PowerModel.chargeCycles(root.batteryInfo)
+                  visible: cycles > 0
+                  label: root.tr("omapowerplan.chargeCycles")
+                  value: Commons.I18n.formatNumber(cycles)
+                }
               }
 
               Column {
