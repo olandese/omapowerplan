@@ -1,0 +1,65 @@
+name: Release
+
+# Pushing a tag vX.Y.Z publishes the GitHub release for it. scripts/release.sh
+# makes the tag, with the commits since the last release as its message.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # The checkout has the tag as a bare ref; fetch it again for its message.
+      - run: git fetch --force --tags origin
+
+      - name: Check the tag against the version
+        run: |
+          manifest=$(jq -r .version manifest.json)
+          package=$(jq -r .version package.json)
+          if [ "$GITHUB_REF_NAME" != "v$manifest" ] || [ "$package" != "$manifest" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME, but manifest.json says $manifest and package.json says $package"
+            exit 1
+          fi
+
+      # The tag's message, less its first line (the title); for a tag made
+      # without one, the commits since the last release.
+      - name: Write the release notes
+        run: |
+          notes="$RUNNER_TEMP/notes.md"
+          previous=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          : > "$notes"
+          # A tag without a message gives its commit's instead: not notes.
+          if [ "$(git cat-file -t "$GITHUB_REF_NAME")" = tag ]; then
+            git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME" > "$notes"
+          fi
+          if [ -z "$(tr -d '[:space:]' < "$notes")" ]; then
+            git log --no-merges --invert-grep --grep='^Release [0-9]' --format='- %s (%h)' "${previous:+$previous..}$GITHUB_REF_NAME" > "$notes"
+          fi
+          if [ -z "$(tr -d '[:space:]' < "$notes")" ]; then
+            echo "::error::No release notes for $GITHUB_REF_NAME"
+            exit 1
+          fi
+          if [ -n "$previous" ]; then
+            printf '\n**Full changelog:** %s/%s/compare/%s...%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$previous" "$GITHUB_REF_NAME" >> "$notes"
+          fi
+          cat "$notes"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "Omapowerplan ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md"

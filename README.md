@@ -324,6 +324,27 @@ omarchy plugin validate .
 omarchy agent look plugin .
 ```
 
+The tests also run on GitHub for every push to main and every pull request.
+
+### Releasing
+
+```sh
+scripts/release.sh minor --push     # or patch, major, or a version such as 1.0.0
+```
+
+It bumps the version in `manifest.json` and `package.json`, runs the tests and
+`omarchy plugin validate`, commits "Release X.Y.Z" and tags it `vX.Y.Z`. The
+tag's message is the release notes: the commits since the last release,
+opened in your editor first so you can say what changed in plain words, or
+the Markdown in a file given with `--notes FILE`. Pushing the tag runs the
+Release workflow, which runs the tests again, checks the tag against both
+version numbers and publishes the GitHub release with those notes; it
+publishes no release without notes. Without `--push` the script stops after
+tagging, and `git push --atomic origin main vX.Y.Z` publishes.
+
+`omarchy plugin update` follows the main branch, not the releases, so a
+pushed commit reaches users whether or not it has been released.
+
 ## Thanks
 
 Omapowerplan is built on other people's work:
