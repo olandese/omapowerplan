@@ -975,8 +975,20 @@ class OmapowerplanHelperTest(unittest.TestCase):
                 except OSError:
                     self.assertLess(time.monotonic(), deadline, "the helper never read its settings")
                     time.sleep(0.01)
-            helper.send_signal(signal.SIGTERM)
-            self.assertEqual(helper.wait(timeout=10), 128 + signal.SIGTERM)
+            # A signal that lands between opening the FIFO and reading it runs
+            # Python's handler only once the read returns, so the read would
+            # wait for good: give the helper time to block, and send it again
+            # if it missed. (The time limit's SIGKILL ends it in real use.)
+            time.sleep(0.2)
+            status = None
+            deadline = time.monotonic() + 10
+            while status is None and time.monotonic() < deadline:
+                helper.send_signal(signal.SIGTERM)
+                try:
+                    status = helper.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+            self.assertEqual(status, 128 + signal.SIGTERM)
         finally:
             if writer is not None:
                 os.close(writer)
