@@ -170,6 +170,71 @@ function isLowS0ix(batteryInfo) {
   return !isNaN(n) && n < 80
 }
 
+// What shows beside the bar icon, in the order a right-click steps through
+// them: nothing ("icon"), the percentage, the power draw ("power"), or both.
+var barLabels = ["icon", "percentage", "power", "both"]
+
+// The choice, from the two switches saved with the bar entry. Older versions
+// saved showPercentage alone, so its true still reads "percentage" and its
+// false "icon".
+function barLabel(settings) {
+  var s = settings || {}
+  var percentage = s.showPercentage === true
+  if (s.showPowerDraw === true) return percentage ? "both" : "power"
+  return percentage ? "percentage" : "icon"
+}
+
+function nextBarLabel(label) {
+  return barLabels[(barLabels.indexOf(label) + 1) % barLabels.length]
+}
+
+// Both switches are written each time, so an older version still reads the
+// percentage right.
+function barLabelSettings(label) {
+  return {
+    showPercentage: label === "percentage" || label === "both",
+    showPowerDraw: label === "power" || label === "both"
+  }
+}
+
+// What the on-screen display says after a right-click: what the bar shows
+// now. Plugged in, the power draw waits for the battery, and it says so.
+function barLabelOsdMessage(label, onBattery, tr) {
+  var t = typeof tr === "function" ? tr : function(key) { return key }
+  if (label === "percentage") return t("omapowerplan.osd.percentageShown")
+  if (label === "power") return t(onBattery ? "omapowerplan.osd.powerShown" : "omapowerplan.osd.powerOnBattery")
+  if (label === "both") return t(onBattery ? "omapowerplan.osd.bothShown" : "omapowerplan.osd.bothOnBattery")
+  return t("omapowerplan.osd.iconOnly")
+}
+
+// The power draw for the bar in whole watts, or 0 for none: at 0.2 W or less
+// the battery is not measuring a draw. A new rate moves the number only once
+// it is clearly off the one shown, so a draw hovering around 13.5 W stays on
+// 13 or 14 rather than flipping between them at every reading.
+function steadyWatts(shown, rate) {
+  var watts = Math.abs(Number(rate))
+  if (!(watts > 0.2)) return 0
+  if (shown > 0 && Math.abs(watts - shown) < 0.75) return shown
+  return Math.max(1, Math.round(watts))
+}
+
+// "14W", in the language's digits. Below 10 W a figure space keeps the
+// second digit's room, so the bar doesn't shift as the draw crosses 10 W.
+function powerDrawText(watts, fmt) {
+  if (!(watts > 0)) return ""
+  var f = typeof fmt === "function" ? fmt : String
+  return (watts < 10 ? "\u2007" : "") + f(watts) + "W"
+}
+
+// The text beside the bar icon. The percentage keeps its place next to the
+// icon whether the power draw shows or not; the draw comes before it.
+function barLabelText(label, percentText, drawText) {
+  var parts = []
+  if ((label === "power" || label === "both") && drawText) parts.push(drawText)
+  if ((label === "percentage" || label === "both") && percentText) parts.push(percentText)
+  return parts.join(" ")
+}
+
 function moveFocus(focusRow, profileIndex, dx, dy, hasLimit, hasTopUp, profileCount) {
   var rows = []
   if (hasLimit) rows.push("limit")
@@ -255,6 +320,14 @@ if (typeof module !== "undefined") {
     formatSleepShort: formatSleepShort,
     formatSleepTooltip: formatSleepTooltip,
     isLowS0ix: isLowS0ix,
+    barLabels: barLabels,
+    barLabel: barLabel,
+    nextBarLabel: nextBarLabel,
+    barLabelSettings: barLabelSettings,
+    barLabelOsdMessage: barLabelOsdMessage,
+    steadyWatts: steadyWatts,
+    powerDrawText: powerDrawText,
+    barLabelText: barLabelText,
     moveFocus: moveFocus,
     usageChart: usageChart
   }

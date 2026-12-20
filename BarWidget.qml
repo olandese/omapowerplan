@@ -91,8 +91,10 @@ Panel {
     root.focusCol = 0
   }
 
-  readonly property bool showPercentage: setting("showPercentage", false) === true
-  readonly property real openPanelIndicatorWidth: showPercentage && !button.vertical ? button.paintedContentWidth : 0
+  // What shows beside the bar icon: "icon" (nothing), "percentage", "power"
+  // (the power draw) or "both". A right-click steps through them.
+  readonly property string barLabel: PowerModel.barLabel(root.settings)
+  readonly property real openPanelIndicatorWidth: button.labelText !== "" && !button.vertical ? button.paintedContentWidth : 0
   readonly property bool batteryPresent: {
     var device = UPower.displayDevice
     return !!(device && device.isPresent)
@@ -630,6 +632,7 @@ Panel {
     chargeRateFresh = discharging
     if (discharging) chargeRateSettle.stop()
     else chargeRateSettle.restart()
+    settleBarWatts()
   }
   Timer {
     id: chargeRateSettle
@@ -664,6 +667,53 @@ Panel {
     return d && d.isPresent && !root.discharging && !root.batteryFlowIdle
   }
   readonly property color batteryFillColor: root.bar ? root.bar.foreground : Commons.Color.foreground
+
+  // ---------- The power draw beside the bar icon ----------
+  // On battery, the battery's discharge rate is what the whole computer
+  // draws. Plugged in, its rate is the charge going in, not what the computer
+  // uses, so the bar shows no watts then. The rate is UPower's, which it
+  // updates as it reads the battery, so nothing has to run for it.
+  readonly property real batteryRate: {
+    var d = UPower.displayDevice
+    return d && d.isPresent ? Math.abs(Number(d.changeRate || 0)) : 0
+  }
+  // The whole watts on the bar, 0 for none (PowerModel.steadyWatts).
+  property real barWatts: 0
+  // Just after unplugging, UPower's rate is still the charge going in, or
+  // 0 W, until the battery measures the draw: even the reading UPower takes
+  // as the charger goes can date from before. So the watts wait until the
+  // rate moves after the first 5 seconds, or 90 seconds at most, as
+  // chargeRateFresh waits after plugging in. When the wait began, or 0.
+  property real unpluggedAt: 0
+
+  function settleBarWatts() {
+    root.unpluggedAt = root.discharging ? Date.now() : 0
+    if (root.discharging) barWattsSettle.restart()
+    else barWattsSettle.stop()
+    updateBarWatts()
+  }
+
+  function updateBarWatts() {
+    root.barWatts = root.discharging && root.unpluggedAt === 0 ? PowerModel.steadyWatts(root.barWatts, root.batteryRate) : 0
+  }
+
+  onBatteryRateChanged: {
+    if (root.unpluggedAt > 0 && Date.now() - root.unpluggedAt >= 5000) {
+      root.unpluggedAt = 0
+      barWattsSettle.stop()
+    }
+    updateBarWatts()
+  }
+  Component.onCompleted: updateBarWatts()
+
+  Timer {
+    id: barWattsSettle
+    interval: 90000
+    onTriggered: {
+      root.unpluggedAt = 0
+      root.updateBarWatts()
+    }
+  }
 
   // Phrases shown in the hero status line, rotated while current flows.
   readonly property var chargingPhrases: [1, 2, 3, 4, 5, 6, 7, 8, 9].map(function(n) { return root.tr("power.chargingPhrase" + n) })
@@ -761,10 +811,10 @@ Panel {
   function toggleChargeLimit() { setChargeLimit(chargeLimitEnabled ? "off" : "on") }
   function toggleTopUpOnce() { setChargeLimit(toppingUpOnce ? "on" : "once") }
 
-  function togglePercentage() {
-    var shown = !root.showPercentage
-    saveSettings({ showPercentage: shown })
-    showOsd(root.batteryIcon(), tr(shown ? "omapowerplan.osd.percentageShown" : "omapowerplan.osd.percentageHidden"))
+  function cycleBarLabel() {
+    var next = PowerModel.nextBarLabel(root.barLabel)
+    saveSettings(PowerModel.barLabelSettings(next))
+    showOsd(root.batteryIcon(), PowerModel.barLabelOsdMessage(next, root.discharging, root.tr))
   }
 
   onOpenedChanged: {
@@ -907,11 +957,14 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: root.batteryIcon()
-    labelText: root.batteryPresent && root.showPercentage && !vertical
-      ? Commons.I18n.formatNumber(Math.round(root.batteryFraction * 100)) + "%" : ""
+    labelText: root.batteryPresent && !vertical
+      ? PowerModel.barLabelText(root.barLabel,
+          Commons.I18n.formatNumber(Math.round(root.batteryFraction * 100)) + "%",
+          PowerModel.powerDrawText(root.barWatts, Commons.I18n.formatNumber))
+      : ""
     tooltipText: ""
     onPressed: function(b) {
-      if (b === Qt.RightButton && root.batteryPresent) root.togglePercentage()
+      if (b === Qt.RightButton && root.batteryPresent) root.cycleBarLabel()
       else if (b === Qt.MiddleButton) root.cycleProfile()
       else root.toggle()
     }
