@@ -343,9 +343,86 @@ test("the profile OSD names the profile, and while it is not the plan's, when th
   assert.equal(powerModel.profileOsdMessage("balanced", "", "battery", tr), "Balanced");
 });
 
-test("the percentage OSD has a message for each state", () => {
-  assert.equal(tr("omapowerplan.osd.percentageShown"), "Battery percentage shown");
-  assert.equal(tr("omapowerplan.osd.percentageHidden"), "Battery percentage hidden");
+test("a saved percentage setting keeps its meaning, and the power draw adds to it", () => {
+  assert.equal(powerModel.barLabel({}), "icon");
+  assert.equal(powerModel.barLabel(null), "icon");
+  assert.equal(powerModel.barLabel({ showPercentage: false }), "icon");
+  assert.equal(powerModel.barLabel({ showPercentage: true }), "percentage");
+  assert.equal(powerModel.barLabel({ showPowerDraw: true }), "power");
+  assert.equal(powerModel.barLabel({ showPercentage: false, showPowerDraw: true }), "power");
+  assert.equal(powerModel.barLabel({ showPercentage: true, showPowerDraw: true }), "both");
+  assert.equal(powerModel.barLabel({ showPercentage: "true" }), "icon");
+});
+
+test("a right-click steps icon, percentage, power draw, both, and saves both switches", () => {
+  const seen = [];
+  let settings = { showPercentage: true, historyPinned: true };
+  for (let i = 0; i < 4; i++) {
+    const next = powerModel.nextBarLabel(powerModel.barLabel(settings));
+    settings = Object.assign({}, settings, powerModel.barLabelSettings(next));
+    seen.push(next);
+    assert.equal(powerModel.barLabel(settings), next);
+  }
+  assert.deepEqual(seen, ["power", "both", "icon", "percentage"]);
+  assert.equal(settings.historyPinned, true);
+  assert.deepEqual({ ...powerModel.barLabelSettings("icon") }, { showPercentage: false, showPowerDraw: false });
+  assert.deepEqual({ ...powerModel.barLabelSettings("both") }, { showPercentage: true, showPowerDraw: true });
+});
+
+test("the OSD says what the bar shows now, and that plugged in the watts wait for the battery", () => {
+  const say = (label, onBattery) => powerModel.barLabelOsdMessage(label, onBattery, tr);
+  assert.equal(say("icon", true), "Battery icon only");
+  assert.equal(say("percentage", false), "Battery percentage shown");
+  assert.equal(say("power", true), "Power draw shown");
+  assert.equal(say("power", false), "Power draw shown on battery");
+  assert.equal(say("both", true), "Battery percentage and power draw shown");
+  assert.equal(say("both", false), "Battery percentage shown, power draw on battery");
+});
+
+test("the bar's watts are whole, and move only once the rate is clearly off them", () => {
+  assert.equal(powerModel.steadyWatts(0, 13.4), 13);
+  assert.equal(powerModel.steadyWatts(0, -13.6), 14);
+  // A rate hovering around 13.5 W keeps the number shown.
+  assert.equal(powerModel.steadyWatts(13, 13.6), 13);
+  assert.equal(powerModel.steadyWatts(13, 13.74), 13);
+  assert.equal(powerModel.steadyWatts(14, 13.3), 14);
+  assert.equal(powerModel.steadyWatts(13, 13.8), 14);
+  assert.equal(powerModel.steadyWatts(14, 13.2), 13);
+  assert.equal(powerModel.steadyWatts(13, 21.2), 21);
+  // No reading is no number, never "0W".
+  assert.equal(powerModel.steadyWatts(13, 0), 0);
+  assert.equal(powerModel.steadyWatts(13, 0.2), 0);
+  assert.equal(powerModel.steadyWatts(0, undefined), 0);
+  assert.equal(powerModel.steadyWatts(0, 0.4), 1);
+});
+
+test("the bar's watts keep two digits' room, and the percentage stays next to the icon", () => {
+  const fmt = (value) => String(value).replace(/[0-9]/g, (d) => String.fromCharCode(0x660 + Number(d)));
+  assert.equal(powerModel.powerDrawText(14), "14W");
+  assert.equal(powerModel.powerDrawText(9), "\u20079W");
+  assert.equal(powerModel.powerDrawText(105), "105W");
+  assert.equal(powerModel.powerDrawText(14, fmt), "١٤W");
+  assert.equal(powerModel.powerDrawText(0), "");
+  assert.equal(powerModel.barLabelText("icon", "80%", "14W"), "");
+  assert.equal(powerModel.barLabelText("percentage", "80%", "14W"), "80%");
+  assert.equal(powerModel.barLabelText("power", "80%", "14W"), "14W");
+  assert.equal(powerModel.barLabelText("both", "80%", "14W"), "14W 80%");
+  // Plugged in there are no watts: the percentage alone, or nothing.
+  assert.equal(powerModel.barLabelText("both", "80%", ""), "80%");
+  assert.equal(powerModel.barLabelText("power", "80%", ""), "");
+});
+
+test("charge cycles show only as a real count", () => {
+  const cycles = (raw) => powerModel.chargeCycles(powerModel.parseKeyValue(raw));
+  assert.equal(cycles("percentage\t80%\nhealth\t99%\ncycles\t80\nlimit_supported\t1\n"), 80);
+  assert.equal(cycles("cycles\t1\n"), 1);
+  // What laptops without a count report: 0, -1, an empty line or nothing.
+  assert.equal(cycles("cycles\t0\n"), 0);
+  assert.equal(cycles("cycles\t-1\n"), 0);
+  assert.equal(cycles("cycles\t\n"), 0);
+  assert.equal(cycles("percentage\t80%\n"), 0);
+  assert.equal(cycles("cycles\tunknown\n"), 0);
+  assert.equal(powerModel.chargeCycles(null), 0);
 });
 
 test("a percentage limit's start shows only when it is below the end", () => {

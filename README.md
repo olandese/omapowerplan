@@ -71,11 +71,19 @@ The icon shows the charge, and a bolt while charging.
 | ------------ | ----------------------------------------------------------- |
 | Click        | Opens or closes the panel                                   |
 | Middle-click | Steps to the next power profile, without opening the panel  |
-| Right-click  | Shows or hides the percentage beside the icon               |
+| Right-click  | Steps through: percentage, power draw, both, icon only      |
+
+The power draw is what the whole computer uses, in watts, as the battery
+reports it, so it shows only on battery: plugged in, the battery's rate is
+the charge going in, not the computer's draw. After you unplug, the watts
+wait for the battery's first reading of the draw (some batteries take half a
+minute) rather than show a stale or 0 W reading. They are whole watts and
+change only when the draw clearly does, so the number stays still.
 
 A middle- or right-click says what it changed on Omarchy's on-screen display:
 the profile it picked, and until when if the plan uses another one
-("Power-saver until you unplug"), or "Battery percentage shown" or "hidden".
+("Power-saver until you unplug"), or what shows beside the icon now
+("Power draw shown", or plugged in "Power draw shown on battery").
 
 To open the panel from a key instead, bind
 `omarchy-shell olandese.omapowerplan.panel toggle` in your Hyprland bindings.
@@ -103,8 +111,11 @@ Everything in the panel works from the keyboard too:
 ### Battery and Battery saver
 
 The header, charge bar, stats, 24-hour history and charge limit are Omarchy's
-own Power panel. The **Battery saver** switch says what it does on your
-laptop, which depends on the hardware:
+own Power panel. The stats add the battery's **Charge cycles**, when the
+laptop keeps a count: many report 0 or nothing, and then the line stays out.
+
+The **Battery saver** switch says what it does on your laptop, which depends
+on the hardware:
 
 - **A percentage limit** Omarchy can read: "Charge to only 80%", with a line
   for what On, Off and "Top up to 100% once" do.
