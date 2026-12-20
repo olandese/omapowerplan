@@ -5,7 +5,7 @@ panel, plus a power plan for the idle timers, the lid and the power profile,
 set separately for **on battery** and **plugged in**, the way Windows does it.
 
 <p align="center">
-  <img src="preview.png" alt="The Omapowerplan panel: battery, power profile, the pinned battery history, battery saver, and the power plan and low-battery rules folded to one line each" width="420">
+  <img src="preview.png" alt="The Omapowerplan panel: battery, power profile and the pinned battery history, with Battery saver, the power plan and the battery rules folded to one line each" width="420">
 </p>
 
 - **Battery:** charge, time left, health, the last 24 hours and the charge
@@ -128,11 +128,13 @@ on the hardware:
   the firmware decides how the battery charges.
 - **A percentage limit only the kernel shows** (ThinkPads with
   `charge_stop_threshold`): Omarchy's switch does not control it, so the
-  panel shows the limit instead of the switch ("The laptop's firmware stops
-  charging at 80%", as in the picture at the top), marks it on the charge bar,
+  panel shows the limit instead of the switch ("Charging stops at 80%", as in
+  the picture at the top), marks it on the charge bar,
   counts **Time to 80%** while charging, and says **Holding at 80%** once
   there. If the firmware mode behind Omarchy's switch is on, the switch stays,
   so it can be turned off.
+
+<img src="screenshots/battery-saver.png" alt="The Battery saver section unfolded on a ThinkPad: charging stops at 80% and starts again below 70%, with the two lists that change it" width="520">
 
 **Changing the charge limit** (ThinkPads): under Battery saver, **Stop
 charging at** and **Start again below** pick where the firmware stops
@@ -168,7 +170,7 @@ Middle-clicking the bar icon does the same without opening the panel.
 
 ### Power plan
 
-<img src="screenshots/power-plan.png" alt="The Power plan section unfolded: a grid with an On battery and a Plugged in column, and rows for Power profile, Screensaver, Displays off, Lock, Sleep, Hibernate and Lid closed" width="520">
+<img src="screenshots/power-plan.png" alt="The Power plan section unfolded: a grid with an On battery and a Plugged in column, rows for Power profile, Keyboard light, Screensaver, Displays off, Lock, Sleep, Hibernate and Lid closed, and the Test… button for hibernation" width="520">
 
 A grid with a column per power source, **On battery** and **Plugged in**, like
 Windows' power settings. Its rows are Power profile, Keyboard light,
@@ -213,7 +215,7 @@ from the list:
 
 ### Battery rules
 
-<img src="screenshots/low-battery.png" alt="The When the battery is low section unfolded: Low battery at 20% switches to Power-saver and notifies, Critical battery at 5% hibernates, with notes underneath on what covers the time asleep" width="520">
+<img src="screenshots/battery-rules.png" alt="The Battery rules section unfolded: Low battery at 20% switches to Power-saver and notifies, Critical battery at 5% hibernates, High battery at 80% does nothing, with notes underneath on Battery saver and on what covers the time asleep" width="520">
 
 Choose a level and what happens there:
 
