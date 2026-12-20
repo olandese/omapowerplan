@@ -165,6 +165,8 @@ Panel {
   readonly property var columns: batteryPresent ? ["battery", "ac"] : ["default"]
   readonly property var planRows: {
     var rows = ["profile", "screensaver", "display", "lock", "sleep"]
+    // With the profile: a level for the source, not a timer.
+    if (keyboardMax > 0) rows.splice(1, 0, "keyboard")
     rows.push("hibernate")
     if (service && service.lidPresent) rows.push("lid")
     return rows
@@ -285,6 +287,28 @@ Panel {
     return []
   }
 
+  // ---------- The keyboard light ----------
+  // The keyboard backlight Omarchy's brightness keys drive, and its top step
+  // (omapowerplan.py keyboard-light). Without one the row is hidden.
+  property var keyboardLight: null
+  readonly property int keyboardMax: keyboardLight ? Number(keyboardLight.max) || 0 : 0
+
+  function keyboardLabel(value) {
+    var name = Model.keyboardStepName(value, root.keyboardMax)
+    if (name === "off") return tr("omapowerplan.off")
+    if (name !== "") return tr("omapowerplan.keyboard." + name)
+    return Commons.I18n.formatNumber(Number(value)) + "%"
+  }
+
+  // Unchanged, then the keyboard's own steps, or a few percentages.
+  function keyboardOptions(column) {
+    var values = [Model.keyboardUnchanged].concat(Model.keyboardChoices(root.keyboardMax).map(String))
+    // A level set from the command line stays selectable.
+    var current = cellValue("keyboard", column)
+    if (values.indexOf(current) < 0) values.push(current)
+    return values.map(function(value) { return { value: value, label: keyboardLabel(value) } })
+  }
+
   // ---------- The lid, when left to the system ----------
   // logind's lid settings and Omarchy's lock on close (omapowerplan.py lid-policy).
   property var lidPolicy: null
@@ -362,6 +386,7 @@ Panel {
 
   function cellValue(key, column) {
     if (key === "profile") return service ? service.profileFor(profileSource(column)) : ""
+    if (key === "keyboard") return Model.keyboardChoice(Model.effectiveConfig(config, column).keyboard, keyboardMax)
     if (followsBattery(key, column)) return "default"
     var value = Model.effectiveConfig(config, column)[key]
     // Displays off past the lock screen's own blank changes nothing: say so.
@@ -404,6 +429,7 @@ Panel {
         options.push({ value: names[p], label: PowerModel.profileLabel(names[p], root.tr) })
       return options
     }
+    if (key === "keyboard") return keyboardOptions(column)
     if (key === "hibernate" && column === "ac")
       options.push({ value: "default", label: tr("omapowerplan.likeOnBattery").arg(valueLabel(key, cellValue(key, "battery"))) })
     if (key === "lid") {
@@ -473,6 +499,7 @@ Panel {
       return
     }
     if (key === "profile") service.setPowerProfile(profileSource(column), value)
+    else if (key === "keyboard") service.setKeyboard(value, column)
     else if (value === "default") service.inherit(key, column)
     else if (key === "lid") service.setLid(value, column)
     else if (key === "hibernate") service.setHibernate(value, column)
@@ -777,6 +804,7 @@ Panel {
     if (!lockStatusProc.running) lockStatusProc.running = true
     if (batteryPresent && !upowerPolicyProc.running) upowerPolicyProc.running = true
     if (planRows.indexOf("lid") >= 0 && !lidPolicyProc.running) lidPolicyProc.running = true
+    if (!keyboardLightProc.running) keyboardLightProc.running = true
     cursorActive = false
     focusRow = ""
     focusCol = 0
@@ -806,6 +834,19 @@ Panel {
         try { root.lidPolicy = JSON.parse(String(text)) || null } catch (error) { root.lidPolicy = null }
       }
     }
+  }
+
+  // Read at start too, so the row is there the first time the plan opens.
+  Process {
+    id: keyboardLightProc
+    command: ["python3", root.helperPath, "keyboard-light"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try { root.keyboardLight = JSON.parse(String(text)) || null } catch (error) { root.keyboardLight = null }
+      }
+    }
+    Component.onCompleted: running = true
   }
 
   Process {

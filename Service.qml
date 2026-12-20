@@ -387,10 +387,21 @@ Item {
     return runHelper(["set-lid", value].concat(sourceArguments(source)))
   }
 
+  // value: "unchanged", "off" or a percent. The helper sets the light when
+  // the change is to the source in use, and on each plug or unplug ("apply").
+  function setKeyboard(value, source) {
+    var requested = Model.requestedKeyboard(value)
+    if (requested === -1) {
+      root.lastError = "Ignored an invalid keyboard light setting"
+      return false
+    }
+    return runHelper(["set-keyboard", String(requested)].concat(sourceArguments(source)))
+  }
+
   // Let a power source follow the default again.
   function inherit(key, source) {
     if (Model.sources.indexOf(source) < 0) return false
-    if (Model.timeoutKeys.concat(["hibernate", "lid"]).indexOf(key) < 0) return false
+    if (Model.timeoutKeys.concat(["hibernate", "lid", "keyboard"]).indexOf(key) < 0) return false
     return runHelper(["inherit", key, "--source", source, "--current", root.powerSource], key === "hibernate")
   }
 
@@ -505,8 +516,9 @@ Item {
   }
 
   onSessionLockedChanged: if (!root.sessionLocked && root.idleCycleRunning) cancelIdleCycle()
-  // Bring Omarchy's screensaver and lock in line with the source, and let the
-  // battery rules see the change (plugging in re-arms them).
+  // Bring Omarchy's screensaver and lock, and the keyboard light, in line with
+  // the source, and let the battery rules see the change (plugging in re-arms
+  // them).
   onPowerSourceChanged: {
     if (root.configLoaded && root.engine) runHelper(["apply", "--current", root.powerSource])
     // Omarchy switches the profile on UPower's word; when UPower missed the
@@ -960,6 +972,7 @@ Item {
     function set(key: string, value: string, source: string): bool {
       if (key === "lid") return root.setLid(value, source)
       if (key === "hibernate") return root.setHibernate(value, source)
+      if (key === "keyboard") return root.setKeyboard(value, source)
       return root.setTimeout(key, Number(value), source)
     }
     function inherit(key: string, source: string): bool { return root.inherit(key, source) }

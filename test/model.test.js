@@ -12,11 +12,11 @@ vm.runInContext(source, model);
 test("parseConfig normalizes persisted values", () => {
   assert.deepEqual(
     JSON.parse(JSON.stringify(model.parseConfig('{"screensaver":600,"display":120,"lock":900,"sleep":3600}'))),
-    { screensaver: 600, display: 120, lock: 900, sleep: 3600, hibernate: 0, lid: "system", ac: {}, battery: {}, lowBattery: { level: 20, action: "nothing" }, criticalBattery: { level: 5, action: "nothing" } }
+    { screensaver: 600, display: 120, lock: 900, sleep: 3600, hibernate: 0, lid: "system", keyboard: "unchanged", ac: {}, battery: {}, lowBattery: { level: 20, action: "nothing" }, criticalBattery: { level: 5, action: "nothing" } }
   );
   assert.deepEqual(
     JSON.parse(JSON.stringify(model.parseConfig("broken"))),
-    { screensaver: 150, display: 0, lock: 300, sleep: 0, hibernate: 0, lid: "system", ac: {}, battery: {}, lowBattery: { level: 20, action: "nothing" }, criticalBattery: { level: 5, action: "nothing" } }
+    { screensaver: 150, display: 0, lock: 300, sleep: 0, hibernate: 0, lid: "system", keyboard: "unchanged", ac: {}, battery: {}, lowBattery: { level: 20, action: "nothing" }, criticalBattery: { level: 5, action: "nothing" } }
   );
 });
 
@@ -110,6 +110,61 @@ test("parseConfig keeps usable per-source overrides only", () => {
   }));
   assert.deepEqual({ ...config.battery }, { sleep: 900, lid: "nothing" });
   assert.deepEqual({ ...config.ac }, {});
+});
+
+test("the keyboard light is unchanged unless a source sets a level", () => {
+  const config = model.parseConfig(JSON.stringify({
+    keyboard: 50,
+    battery: { keyboard: 0 },
+    ac: { keyboard: "unchanged" }
+  }));
+  assert.equal(model.effectiveConfig(config, "battery").keyboard, 0);
+  assert.equal(model.effectiveConfig(config, "ac").keyboard, "unchanged");
+  assert.equal(model.effectiveConfig(config, "default").keyboard, 50);
+  // An old file, or a level that cannot be used, leaves the light alone.
+  assert.equal(model.parseConfig("{}").keyboard, "unchanged");
+  assert.equal(model.parseConfig('{"keyboard":101}').keyboard, "unchanged");
+  assert.equal(model.parseConfig('{"keyboard":"bright"}').keyboard, "unchanged");
+  assert.deepEqual({ ...model.parseConfig('{"battery":{"keyboard":12.5}}').battery }, {});
+});
+
+test("requestedKeyboard takes unchanged, off or a whole percent", () => {
+  assert.equal(model.requestedKeyboard("unchanged"), "unchanged");
+  assert.equal(model.requestedKeyboard("off"), 0);
+  assert.equal(model.requestedKeyboard("0"), 0);
+  assert.equal(model.requestedKeyboard(50), 50);
+  assert.equal(model.requestedKeyboard("100"), 100);
+  assert.equal(model.requestedKeyboard("101"), -1);
+  assert.equal(model.requestedKeyboard("-5"), -1);
+  assert.equal(model.requestedKeyboard("50%"), -1);
+  assert.equal(model.requestedKeyboard(""), -1);
+});
+
+test("a keyboard with few steps offers them by name", () => {
+  // tpacpi::kbd_backlight: 0, 1 and 2.
+  assert.deepEqual([...model.keyboardChoices(2)], [0, 50, 100]);
+  assert.deepEqual([...model.keyboardChoices(2)].map((p) => model.keyboardStepName(p, 2)), ["off", "low", "high"]);
+  assert.deepEqual([...model.keyboardChoices(3)].map((p) => model.keyboardStepName(p, 3)), ["off", "low", "medium", "high"]);
+  assert.deepEqual([...model.keyboardChoices(1)].map((p) => model.keyboardStepName(p, 1)), ["off", "on"]);
+  assert.equal(model.keyboardStepName("unchanged", 2), "unchanged");
+  // Each choice lands on its own step, and never a low level on off.
+  assert.deepEqual([0, 33, 67, 100].map((p) => model.keyboardLevel(p, 3)), [0, 1, 2, 3]);
+  assert.equal(model.keyboardLevel(1, 2), 1);
+  assert.equal(model.keyboardLevel(25, 2), 1);
+  // A level set elsewhere shows as the step it lands on.
+  assert.equal(model.keyboardChoice(25, 2), "50");
+  assert.equal(model.keyboardChoice(100, 2), "100");
+  assert.equal(model.keyboardChoice("unchanged", 2), "unchanged");
+});
+
+test("a keyboard with many steps offers percentages", () => {
+  assert.deepEqual([...model.keyboardChoices(255)], [0, 25, 50, 75, 100]);
+  assert.equal(model.keyboardStepName(50, 255), "");
+  assert.equal(model.keyboardStepName(0, 255), "off");
+  assert.equal(model.keyboardChoice(30, 255), "30");
+  assert.equal(model.keyboardLevel(50, 255), 128);
+  assert.equal(model.keyboardLevel(100, 255), 255);
+  assert.deepEqual([...model.keyboardChoices(0)], []);
 });
 
 test("effectiveConfig puts a source's own values over the defaults", () => {

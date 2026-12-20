@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -51,6 +53,9 @@ LINE_POWER_TYPES = {"Mains", "USB", "USB_C", "USB_PD", "USB_PD_DRP", "Wireless"}
 # Suspend then hibernate with no delay set: systemd then hibernates a laptop
 # once its battery runs low, and needs no system-wide setting for it.
 HIBERNATE_LOW_BATTERY = "low-battery"
+# The keyboard light is left alone unless a source sets a level, in percent
+# (0 is off), so the plan reads the same on another keyboard.
+KEYBOARD_UNCHANGED = "unchanged"
 # Sandman's sleep drop-in, which sorts after Omapowerplan's and so wins over it.
 LEGACY_SLEEP_CONFIG_NAMES = ("90-sandman.conf",)
 TIMESPAN_UNITS = {
@@ -234,6 +239,21 @@ def lid_action(value: Any) -> str:
     return value if isinstance(value, str) and value in LID_ACTIONS else DEFAULT_LID_ACTION
 
 
+def keyboard_value(value: Any) -> int | str | None:
+    """A keyboard light setting: KEYBOARD_UNCHANGED or a whole percent, or
+    None when the value is unusable."""
+    if value == KEYBOARD_UNCHANGED:
+        return KEYBOARD_UNCHANGED
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100:
+        return value
+    return None
+
+
+def keyboard_setting(value: Any) -> int | str:
+    setting = keyboard_value(value)
+    return KEYBOARD_UNCHANGED if setting is None else setting
+
+
 def override_seconds(value: Any) -> int | None:
     """A per-source timeout, or None when the value is unusable (inherit)."""
     if isinstance(value, bool):
@@ -277,12 +297,14 @@ def normalized_overrides(value: Any) -> dict[str, int | str]:
         result["hibernate"] = 0
     if isinstance(value.get("lid"), str) and value["lid"] in LID_ACTIONS:
         result["lid"] = value["lid"]
+    if keyboard_value(value.get("keyboard")) is not None:
+        result["keyboard"] = value["keyboard"]
     return result
 
 
 def effective_config(config: dict[str, Any], source: str) -> dict[str, int | str]:
     """The defaults with the given source's overrides applied."""
-    result = {key: config[key] for key in (*TIMEOUT_KEYS, "hibernate", "lid")}
+    result = {key: config[key] for key in (*TIMEOUT_KEYS, "hibernate", "lid", "keyboard")}
     overrides = config.get(source) if source in SOURCES else None
     if isinstance(overrides, dict):
         result.update(overrides)
@@ -383,6 +405,7 @@ def current_config() -> dict[str, int | str]:
         "sleep": seconds(stored.get("sleep"), DEFAULT_SLEEP, allow_off=True),
         "hibernate": hibernate_value(stored.get("hibernate")),
         "lid": lid_action(stored.get("lid")),
+        "keyboard": keyboard_setting(stored.get("keyboard")),
         "ac": normalized_overrides(stored.get("ac")),
         "battery": normalized_overrides(stored.get("battery")),
         "lowBattery": battery_rule(stored.get("lowBattery"), "low"),
@@ -427,8 +450,10 @@ def apply_idle_config(config: dict[str, Any], source: str) -> bool:
 
 
 def apply_source(source: str) -> dict[str, Any]:
-    """Bring Omarchy's idle settings in line with the power source in use."""
+    """Bring Omarchy's idle settings and the keyboard light in line with the
+    power source in use."""
     config = current_config()
+    apply_keyboard_light(effective_config(config, source)["keyboard"])
     if apply_idle_config(config, source):
         rearm_native_idle(config, source)
     return config
@@ -509,7 +534,7 @@ def save_setting(key: str, value: int | str, source: str, current: str) -> dict[
     store_setting(config, key, value, source)
     if source in SOURCES:
         fold_shared(config, key)
-    finish_change(config, key, current)
+    finish_change(config, key, current, source)
     return config
 
 
@@ -517,11 +542,11 @@ def inherit_setting(key: str, source: str, current: str) -> dict[str, Any]:
     """Drop a source's own value so it follows the default again."""
     config = current_config()
     config[source] = {name: value for name, value in config[source].items() if name != key}
-    finish_change(config, key, current)
+    finish_change(config, key, current, source)
     return config
 
 
-def finish_change(config: dict[str, Any], key: str, current: str) -> None:
+def finish_change(config: dict[str, Any], key: str, current: str, source: str | None = None) -> None:
     if key in ("screensaver", "lock"):
         changed = apply_idle_config(config, current)
         atomic_write(config_path(), config)
@@ -531,6 +556,8 @@ def finish_change(config: dict[str, Any], key: str, current: str) -> None:
     atomic_write(config_path(), config)
     if key == "lid":
         sync_hypr_lid_override(lid_override_action(config))
+    elif key == "keyboard" and source is not None and keyboard_in_use(config, source, current):
+        apply_keyboard_light(effective_config(config, current)["keyboard"])
 
 
 def set_timeout(key: str, value: int, source: str, current: str) -> dict[str, Any]:
@@ -995,6 +1022,121 @@ def set_lid(value: str, source: str = "default", current: str = "ac") -> dict[st
     return save_setting("lid", value, source, current)
 
 
+def set_keyboard(value: int | str, source: str = "default", current: str = "ac") -> dict[str, Any]:
+    return save_setting("keyboard", value, source, current)
+
+
+def keyboard_in_use(config: dict[str, Any], source: str, current: str) -> bool:
+    """Whether a change to a source's keyboard light is to the one in use,
+    and so is set at once: also when picked again, after the keys changed the
+    light. A change to the other source leaves the light alone."""
+    return source == current or (source not in SOURCES and "keyboard" not in config[current])
+
+
+def leds_dir() -> Path:
+    return Path(os.environ.get("OMAPOWERPLAN_LEDS_PATH", "/sys/class/leds"))
+
+
+def keyboard_light() -> dict[str, Any]:
+    """The keyboard backlight Omarchy's brightness keys drive: the first
+    *kbd_backlight* LED, as omarchy-brightness-keyboard picks it, and its top
+    step. Reading it needs no root."""
+    try:
+        entries = sorted(leds_dir().glob("*kbd_backlight*"))
+    except OSError:
+        entries = []
+    top = read_attribute(entries[0] / "max_brightness") if entries else None
+    if top is None or not top.isdigit() or int(top) == 0:
+        return {"device": None, "max": 0}
+    return {"device": entries[0].name, "max": int(top)}
+
+
+def keyboard_level(percent: int, top: int) -> int:
+    """The device's step for a level in percent: the nearest, but never 0 for
+    a level above 0, so Low on a keyboard with few steps is not off. Model.js
+    keyboardLevel names the same step."""
+    if percent <= 0 or top < 1:
+        return 0
+    return max(1, min(top, math.floor(percent * top / 100 + 0.5)))
+
+
+def keyboard_restore_path(device: str) -> Path:
+    """Where omarchy-brightness-keyboard keeps the level to bring back after
+    the lock screen blanked the light, under a lock file next to it."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    return Path(runtime) / f"omarchy-brightness-keyboard-{device}"
+
+
+def hold_lock(descriptor: int, seconds: float = 2.0) -> bool:
+    """Omarchy holds the lock only while it blanks or restores the light;
+    give up rather than hold up the settings queue behind it."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+        except OSError:
+            return False
+
+
+def apply_keyboard_light(value: Any) -> str:
+    """Set the keyboard light to a level in percent; leave it when unchanged.
+
+    The lock screen blanks the light with omarchy-brightness-keyboard, which
+    saves the level and sets it back on wake. Set now, the wake would undo the
+    level, or the light would come on under the blanked lock. So while a
+    level is saved, change that instead, under the same lock.
+    """
+    if keyboard_value(value) in (None, KEYBOARD_UNCHANGED):
+        return "unchanged"
+    light = keyboard_light()
+    device = light["device"]
+    if not device:
+        return "none"
+    level = keyboard_level(int(value), light["max"])
+    saved = keyboard_restore_path(device)
+    try:
+        lock = os.open(f"{saved}.lock", os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    except OSError as error:
+        print(f"omapowerplan: keyboard light not set: {error}", file=sys.stderr)
+        return "failed"
+    try:
+        if not hold_lock(lock):
+            print("omapowerplan: keyboard light not set: its brightness is busy", file=sys.stderr)
+            return "busy"
+        try:
+            blanked = saved.stat().st_size > 0
+        except OSError:
+            blanked = False
+        if blanked:
+            try:
+                atomic_write_text(saved, f"{level}\n")
+            except OSError as error:
+                print(f"omapowerplan: keyboard light not set: {error}", file=sys.stderr)
+                return "failed"
+            print(f"omapowerplan: keyboard light {level} of {light['max']} once the lock screen wakes",
+                  file=sys.stderr)
+            return "on-wake"
+        brightnessctl = os.environ.get("OMAPOWERPLAN_BRIGHTNESSCTL", "brightnessctl")
+        try:
+            completed = subprocess.run([brightnessctl, "-d", device, "set", str(level)],
+                                       check=False, capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"omapowerplan: keyboard light not set: {error}", file=sys.stderr)
+            return "failed"
+        if completed.returncode != 0:
+            print("omapowerplan: keyboard light not set: brightnessctl failed", file=sys.stderr)
+            return "failed"
+        print(f"omapowerplan: keyboard light {level} of {light['max']}", file=sys.stderr)
+        return "set"
+    finally:
+        os.close(lock)
+
+
 def timeout(raw: str) -> int:
     """Accept 0 (Off) or a positive timeout no larger than MAX_TIMEOUT.
 
@@ -1017,6 +1159,17 @@ def hibernate_argument(raw: str) -> int | str:
     return HIBERNATE_LOW_BATTERY if raw == HIBERNATE_LOW_BATTERY else timeout(raw)
 
 
+def keyboard_argument(raw: str) -> int | str:
+    """unchanged, off, or a whole percent from 0 (off) to 100."""
+    if raw == KEYBOARD_UNCHANGED:
+        return KEYBOARD_UNCHANGED
+    if raw == "off":
+        return 0
+    if not raw.isdigit() or int(raw) > 100:
+        raise argparse.ArgumentTypeError(f"{raw!r} is not {KEYBOARD_UNCHANGED}, off or a percentage from 0 to 100")
+    return int(raw)
+
+
 def add_source_arguments(command: argparse.ArgumentParser) -> None:
     command.add_argument("--source", choices=("default", *SOURCES), default="default",
                          help="change the default, or only what applies on one power source")
@@ -1034,6 +1187,7 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("charge-limit", help="the battery's charge thresholds, as the kernel reports them")
     commands.add_parser("upower-policy", help="when UPower acts on a critical battery, and how")
     commands.add_parser("lid-policy", help="what closing the lid does when Omapowerplan leaves it to the system")
+    commands.add_parser("keyboard-light", help="the keyboard backlight and its top step")
     apply = commands.add_parser("apply")
     apply.add_argument("--current", choices=SOURCES)
     for key in TIMEOUT_KEYS:
@@ -1048,7 +1202,7 @@ def parser() -> argparse.ArgumentParser:
                                 help="compare systemd's sleep settings with the plan")
     check.add_argument("--battery", choices=("yes", "no"), default="yes")
     inherit = commands.add_parser("inherit", help="let a power source follow the default again")
-    inherit.add_argument("key", choices=(*TIMEOUT_KEYS, "hibernate", "lid"))
+    inherit.add_argument("key", choices=(*TIMEOUT_KEYS, "hibernate", "lid", "keyboard"))
     inherit.add_argument("--source", choices=SOURCES, required=True)
     inherit.add_argument("--current", choices=SOURCES)
     configure_hibernate_parser = commands.add_parser("configure-hibernate")
@@ -1057,6 +1211,10 @@ def parser() -> argparse.ArgumentParser:
     lid = commands.add_parser("set-lid")
     lid.add_argument("action", choices=LID_ACTIONS)
     add_source_arguments(lid)
+    keyboard = commands.add_parser("set-keyboard", help="the keyboard light on a power source")
+    keyboard.add_argument("level", type=keyboard_argument,
+                          help=f"a percentage, 0 or off for off, or {KEYBOARD_UNCHANGED} to leave it alone")
+    add_source_arguments(keyboard)
     rule = commands.add_parser("set-battery-rule", help="what to do when the battery runs low")
     rule.add_argument("kind", choices=tuple(BATTERY_ACTIONS))
     rule.add_argument("--level", type=int)
@@ -1262,6 +1420,8 @@ def main() -> int:
             config = upower_policy()
         elif args.command == "lid-policy":
             config = lid_policy()
+        elif args.command == "keyboard-light":
+            config = keyboard_light()
         elif args.command == "hibernate-check":
             config = sleep_config_status(current_config(), args.battery == "yes")
         elif args.command == "apply":
@@ -1280,6 +1440,8 @@ def main() -> int:
             config = set_battery_rule(args.kind, args.level, args.action)
         elif args.command == "set-power-profile":
             config = set_power_profile(args.source, args.profile)
+        elif args.command == "set-keyboard":
+            config = set_keyboard(args.level, args.source, current_source(args.current))
         else:
             config = set_lid(args.action, args.source, current_source(args.current))
     except ConfigError as error:

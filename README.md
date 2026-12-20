@@ -10,9 +10,9 @@ set separately for **on battery** and **plugged in**, the way Windows does it.
 
 - **Battery:** charge, time left, health, the last 24 hours and the charge
   limit, as in Omarchy's own Power panel.
-- **Power plan:** power profile, screensaver, displays off, lock, sleep,
-  hibernate and lid closed, each set for on battery and for plugged in. When
-  you plug in or unplug, the plan switches over at once.
+- **Power plan:** power profile, keyboard light, screensaver, displays off,
+  lock, sleep, hibernate and lid closed, each set for on battery and for
+  plugged in. When you plug in or unplug, the plan switches over at once.
 - **When the battery is low:** notify you, switch to Power-saver, sleep,
   hibernate or shut down, at the levels you choose.
 - **One widget instead of two:** it replaces Omarchy's Power widget and
@@ -131,8 +131,8 @@ Middle-clicking the bar icon does the same without opening the panel.
 <img src="screenshots/power-plan.png" alt="The Power plan section unfolded: a grid with an On battery and a Plugged in column, and rows for Power profile, Screensaver, Displays off, Lock, Sleep, Hibernate and Lid closed" width="520">
 
 A grid with a column per power source, **On battery** and **Plugged in**, like
-Windows' power settings. Its rows are Power profile, Screensaver, Displays
-off, Lock, Sleep, Hibernate and Lid closed.
+Windows' power settings. Its rows are Power profile, Keyboard light,
+Screensaver, Displays off, Lock, Sleep, Hibernate and Lid closed.
 
 - Every cell shows what applies on that source. A computer without a battery
   gets a single column.
@@ -148,6 +148,12 @@ from the list:
 - **Custom…** turns the cell into a text box: type the time (`45` is
   minutes; `1:30`, `1h30`, `90m` and `30s` work too), Enter sets it, Esc or a
   click elsewhere leaves the cell as it was.
+- **Keyboard light** is left as it is (**Unchanged**) until you pick a
+  level: Off, the keyboard's own steps (Low and High on a ThinkPad), or a
+  percentage on a keyboard with many steps. It is set when you plug in or
+  unplug, and when you change it for the source in use. In between, the
+  keyboard's brightness keys work as usual. The row shows only on a computer
+  with a keyboard backlight.
 - **Displays off** offers only the times before the lock screen turns the
   displays off itself: Omarchy's lock does that 5 seconds after locking, and
   Lock Screen Explorer after its own delay. Past that, the cell reads **With
@@ -263,6 +269,15 @@ what UPower does on its own: its level and action are read from
 - **Lid:** the lid-close override in `~/.config/hypr/bindings.lua` is installed
   while any column picks an action Omapowerplan handles. If Sandman left its own
   block there, Omapowerplan replaces it.
+- **Keyboard light:** set with `brightnessctl`, as Omarchy's brightness keys
+  do, on the first `*kbd_backlight*` light in `/sys/class/leds`; no password
+  needed. It is also set when Omapowerplan starts. It is never polled, so a
+  change from the keys stays until the next plug or unplug.
+  - Omarchy's lock screen turns the light off and back on with
+    `omarchy-brightness-keyboard`, which keeps the level to bring back in
+    `$XDG_RUNTIME_DIR`. If you plug in or unplug while the lock has the light
+    off, Omapowerplan changes that level instead, under the same lock, so the
+    light comes back at the new level when you wake the screen.
 - **Power profiles:** these are Omarchy's: it keeps one per source in
   `~/.local/state/omarchy/powerprofiles/` and switches when you plug in or
   unplug. Picking a profile in the plan for the source in use applies it at
@@ -289,6 +304,7 @@ Omapowerplan answers on the shell's IPC target `olandese.omapowerplan`:
 omarchy-shell olandese.omapowerplan status
 omarchy-shell olandese.omapowerplan set sleep 900 battery          # seconds; source default, ac or battery
 omarchy-shell olandese.omapowerplan set lid display default
+omarchy-shell olandese.omapowerplan set keyboard 0 battery         # percent, off, or unchanged
 omarchy-shell olandese.omapowerplan inherit sleep battery          # follow the top-level value again
 omarchy-shell olandese.omapowerplan setPowerProfile battery power-saver
 omarchy-shell olandese.omapowerplan setBatteryRule low 20 saver    # -1 or "" keeps that part
