@@ -1832,7 +1832,7 @@ Panel {
 
             Column {
               visible: root.saverOpen && (root.limitSwitchShown || root.showTopUpButton || root.limitDescription !== ""
-                || (root.firmwareLimitText !== "" && !saverInline.visible))
+                || (root.firmwareLimitText !== "" && !saverInline.visible && !root.chargeEditorShown))
               width: parent.width
               spacing: Style.spacing.labelGap
 
@@ -1940,8 +1940,9 @@ Panel {
                 text: root.limitDescription
               }
 
+              // With the editor, the header and its lists already say it.
               InfoLabel {
-                visible: root.firmwareLimitText !== "" && !saverInline.visible
+                visible: root.firmwareLimitText !== "" && !saverInline.visible && !root.chargeEditorShown
                 width: parent.width
                 wrapMode: Text.WordWrap
                 text: root.firmwareLimitText
