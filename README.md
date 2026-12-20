@@ -314,6 +314,15 @@ what UPower does on its own: its level and action are read from
 - **High battery:** the mirror of the low rule. It acts once per charge, when
   the level is crossed going up while plugged in, and unplugging resets it.
   Plugged in already past the level, it waits for the next charge.
+- **Time limits:** every command Omapowerplan starts and waits for has a time
+  limit, so one that hangs cannot stop it from asking again: 5 seconds for a
+  quick question to the system, 10 for Omarchy's scripts, 30 for its own
+  helper and for a change.
+  - A command stopped at its limit leaves the last known values as they were,
+    and the next check asks again. A setting it was saving is reported in the
+    panel.
+  - The lid monitor, the password prompt, the setup terminal and the requests
+    to sleep, hibernate or shut down have no limit.
 
 ## Command line
 
@@ -335,6 +344,10 @@ omarchy-shell olandese.omapowerplan refresh
 ```
 
 The panel itself is `olandese.omapowerplan.panel` (`toggle`, `open`, `close`).
+
+`status` also says which commands were stopped at their time limit
+(`timeLimitHits`): how many times each, and the last one, with when. Each
+stop is in the shell's log too, as a warning.
 
 ## Removing it
 
