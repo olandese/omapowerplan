@@ -402,9 +402,13 @@ Omapowerplan is built on other people's work:
   idle engine comes from: the timers, the lid handling, the sleep-inhibitor
   check, writing systemd's hibernate delay and the bridge for replacement bars.
   Omapowerplan adds
-  the per-source plan, the power profiles and the low-battery rules.
+  the per-source plan, the power profiles and the battery rules.
 - **[Omarchy](https://github.com/omacom/omarchy)** by David Heinemeier Hansson
   supplies the battery half of the panel and its translations: the panel is
   Omarchy's Power panel.
+- **[PowerCore](https://github.com/gdeyoung/omarchy-powercore)** by Greg
+  DeYoung gave the ideas for the time limits on commands, the power draw on
+  the bar, the charge cycles, the sleep record and hibernation test, the
+  keyboard light per source and the high-battery reminder.
 
-Both are MIT licensed; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+All three are MIT licensed; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
