@@ -379,11 +379,11 @@ Panel {
   }
 
   // A middle- or right-click on the icon changes something without opening
-  // the panel, so Omarchy's on-screen display says what changed, as its audio
-  // panel does for the volume.
+  // the panel, so Omarchy's on-screen display says what changed. Through its
+  // command: the shell lets only Omarchy's own panels summon the OSD, and
+  // turns a plugin's bar.shell.summon("omarchy.osd") down without a word.
   function showOsd(icon, message) {
-    if (!root.bar || !root.bar.shell || typeof root.bar.shell.summon !== "function") return
-    root.bar.shell.summon("omarchy.osd", JSON.stringify({ icon: icon, message: message }))
+    Quickshell.execDetached(["omarchy-osd", "-i", icon, "-m", message])
   }
 
   function cycleProfile() {
