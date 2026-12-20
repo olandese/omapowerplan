@@ -8,6 +8,7 @@ import qs.Ui
 import "PowerModel.js" as PowerModel
 import "Model.js" as Model
 import "TimeLimit.js" as TimeLimit
+import "ChargeLimit.js" as ChargeLimit
 import "bridge" as OmapowerplanBridge
 
 // The bar icon and its panel. The battery part (hero, charge bar, stats,
@@ -162,6 +163,86 @@ Panel {
   readonly property string sleepShort: PowerModel.formatSleepShort(root.batteryInfo, Commons.I18n.formatNumber)
   readonly property string sleepTooltip: PowerModel.formatSleepTooltip(root.batteryInfo, Commons.I18n.formatNumber)
   readonly property bool sleepLowS0ix: PowerModel.isLowS0ix(root.batteryInfo)
+
+  // ---------- The charge limit in the firmware (ChargeLimit.js) ----------
+  // Where the battery has a backend, the panel changes where charging stops
+  // and starts again. Not where UPower owns the numbers ("threshold"):
+  // Omarchy's switch has UPower write them there, and two writers would fight.
+  readonly property var chargeInfo: service ? service.chargeLimitInfo : null
+  readonly property bool chargeEditorShown: root.batteryPresent && root.limitKind !== "threshold"
+    && ChargeLimit.editable(root.chargeInfo)
+  readonly property bool chargeStartShown: ChargeLimit.startSupported(root.chargeInfo)
+  readonly property var chargeActual: ChargeLimit.actual(root.chargeInfo)
+  // What is picked here and not applied yet, or null: the lists show the
+  // battery's own values otherwise.
+  property var chargeDraft: null
+  readonly property var chargeShown: root.chargeDraft || root.chargeActual
+  readonly property bool chargePending: !!root.chargeDraft && !ChargeLimit.same(root.chargeDraft, root.chargeActual)
+  // Where the hardware forgets: the limit last applied, when it holds another now.
+  readonly property var chargeForgotten: ChargeLimit.forgotten(root.chargeInfo, root.config.chargeLimit)
+  readonly property bool chargeApplying: !!service && service.applyingChargeLimit
+  readonly property var chargeTarget: root.chargePending ? root.chargeDraft : root.chargeForgotten
+  readonly property bool chargeApplyShown: root.chargeEditorShown && (root.chargeTarget !== null || root.chargeApplying)
+  readonly property string chargeResult: service ? service.chargeLimitResult : ""
+  readonly property string chargeNote: {
+    if (!root.chargeEditorShown) return ""
+    if (root.chargeApplying) return tr("omapowerplan.chargeLimit.applying")
+    if (root.chargePending)
+      return tr(ChargeLimit.persistent(root.chargeInfo) ? "omapowerplan.chargeLimit.pending.kept" : "omapowerplan.chargeLimit.pending.forgotten")
+    if (root.chargeForgotten) return tr("omapowerplan.chargeLimit.reset").arg(chargeEndLabel(root.chargeForgotten.end))
+    if (["applied", "different", "cancelled", "failed"].indexOf(root.chargeResult) >= 0)
+      return tr("omapowerplan.chargeLimit." + root.chargeResult)
+    return ""
+  }
+  // "urgent", "warning" or "" for a plain note.
+  readonly property string chargeNoteTone: {
+    if (root.chargeApplying || root.chargePending) return ""
+    if (root.chargeForgotten) return "warning"
+    if (root.chargeResult === "failed") return "urgent"
+    return root.chargeResult === "different" || root.chargeResult === "cancelled" ? "warning" : ""
+  }
+
+  function chargeEndLabel(end) {
+    return end === ChargeLimit.endOff ? tr("omapowerplan.chargeLimit.off") : Commons.I18n.formatNumber(end) + "%"
+  }
+
+  function chargeStartLabel(start) {
+    return start === ChargeLimit.startNone ? tr("omapowerplan.chargeLimit.noStart") : Commons.I18n.formatNumber(start) + "%"
+  }
+
+  // part: "end" or "start".
+  function chargeOptions(part) {
+    var shown = root.chargeShown
+    if (!shown) return []
+    var values = part === "end" ? ChargeLimit.endChoices(root.chargeInfo, shown.end)
+      : ChargeLimit.startChoices(root.chargeInfo, shown.end, shown.start)
+    return values.map(function(value) {
+      return { value: String(value), label: part === "end" ? chargeEndLabel(value) : chargeStartLabel(value) }
+    })
+  }
+
+  function pickCharge(part, value) {
+    if (root.chargeApplying || !root.chargeShown) return
+    var next = ChargeLimit.withChoice(root.chargeInfo, root.chargeShown, part, value)
+    root.chargeDraft = ChargeLimit.same(next, root.chargeActual) ? null : next
+  }
+
+  function applyCharge() {
+    if (!service || !root.chargeTarget || root.chargeApplying) return
+    service.setChargeLimit(root.chargeTarget.end, root.chargeTarget.start)
+  }
+
+  // After Apply…, applied or not, the lists show what the battery holds.
+  Connections {
+    target: root.service
+    ignoreUnknownSignals: true
+    function onApplyingChargeLimitChanged() {
+      if (root.service.applyingChargeLimit) return
+      root.chargeDraft = null
+      if (root.focusRow === "charge:apply") root.focusRow = "charge:end"
+      root.refreshBatteryInfo()
+    }
+  }
 
   // ---------- The plan, as the service reports it ----------
   readonly property var config: service ? service.configState : Model.parseConfig("{}")
@@ -583,6 +664,11 @@ Panel {
     if (batteryPresent) rows.push({ id: "history", count: historyPinned ? 1 : 2 })
     if (limitSwitchShown) rows.push({ id: "limit", count: 1 })
     if (batteryPresent && showTopUpButton) rows.push({ id: "topup", count: 1 })
+    if (chargeEditorShown) {
+      rows.push({ id: "charge:end", count: 1 })
+      if (chargeStartShown) rows.push({ id: "charge:start", count: 1 })
+      if (chargeApplyShown) rows.push({ id: "charge:apply", count: 1 })
+    }
     if (batteryPresent) rows.push({ id: "section:plan", count: 1 })
     if (planOpen) {
       for (var i = 0; i < planRows.length; i++) {
@@ -619,6 +705,7 @@ Panel {
     if (focusRow === "profile") { setActiveProfile(profileChoices[focusCol]); return }
     if (focusRow === "limit") { toggleChargeLimit(); return }
     if (focusRow === "topup") { toggleTopUpOnce(); return }
+    if (focusRow === "charge:apply") { applyCharge(); return }
     if (focusRow === "history") {
       if (historyPinned) setHistoryPinned(false)
       else if (focusCol === 1) setHistoryPinned(true)
@@ -862,6 +949,7 @@ Panel {
       return
     }
     chargeLimitError = ""
+    chargeDraft = null
     refresh()
     if (!lockStatusProc.running) lockStatusProc.running = true
     if (batteryPresent && !upowerPolicyProc.running) upowerPolicyProc.running = true
@@ -1561,12 +1649,12 @@ Panel {
 
           // ---------- Battery saver: charge limit toggle (+ one-time top-up) ----------
           PanelSeparator {
-            visible: root.batteryPresent && (root.chargeLimitSupported || root.showFirmwareLimit)
+            visible: root.batteryPresent && (root.chargeLimitSupported || root.showFirmwareLimit || root.chargeEditorShown)
             foreground: root.bar.foreground
           }
 
           Column {
-            visible: root.batteryPresent && (root.chargeLimitSupported || root.showFirmwareLimit)
+            visible: root.batteryPresent && (root.chargeLimitSupported || root.showFirmwareLimit || root.chargeEditorShown)
             width: parent.width
             spacing: Style.space(10)
 
@@ -1712,6 +1800,107 @@ Panel {
               }
             }
 
+            // Where charging stops and starts again, in the firmware
+            // (ChargeLimit.js): picked in the lists, written by Apply….
+            Column {
+              id: chargeEditor
+              visible: root.chargeEditorShown
+              width: parent.width
+              spacing: Style.space(6)
+
+              Repeater {
+                model: root.chargeStartShown ? ["end", "start"] : ["end"]
+
+                Row {
+                  id: chargeRow
+                  required property string modelData
+                  spacing: planSection.gap
+
+                  InfoLabel {
+                    width: planSection.labelWidth
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.tr("omapowerplan.chargeLimit." + chargeRow.modelData)
+                    opacity: 0.85
+                    elide: Text.ElideRight
+                  }
+
+                  Dropdown {
+                    id: chargeDropdown
+                    width: planSection.cellWidth
+                    height: Style.space(26)
+                    enabled: !root.chargeApplying
+                    showLabel: false
+                    rowHeight: Style.space(26)
+                    popupRowHeight: Style.space(26)
+                    options: root.chargeOptions(chargeRow.modelData)
+                    foreground: root.bar.foreground
+                    fontFamily: root.bar.fontFamily
+                    hasCursor: root.hasCursor("charge:" + chargeRow.modelData, 0)
+                    onHovered: function(h) {
+                      if (!h) return
+                      root.cursorActive = true
+                      root.focusRow = "charge:" + chargeRow.modelData
+                      root.focusCol = 0
+                    }
+                    onChanged: function(v) { root.pickCharge(chargeRow.modelData, v) }
+                    onPopupOpenChanged: root.popupChanged(popupOpen)
+                    Component.onCompleted: root.registerDropdown("charge:" + chargeRow.modelData + ":0", chargeDropdown)
+                    Component.onDestruction: root.registerDropdown("charge:" + chargeRow.modelData + ":0", null)
+
+                    Binding {
+                      target: chargeDropdown
+                      property: "value"
+                      value: root.chargeShown ? String(root.chargeShown[chargeRow.modelData]) : ""
+                    }
+                  }
+                }
+              }
+
+              // Not applied yet, or how the last Apply… went.
+              Item {
+                visible: root.chargeNote !== "" || root.chargeApplyShown
+                width: parent.width
+                implicitHeight: Math.max(chargeNoteText.implicitHeight, chargeApplyButton.visible ? chargeApplyButton.implicitHeight : 0)
+
+                Text {
+                  id: chargeNoteText
+                  anchors.left: parent.left
+                  anchors.right: chargeApplyButton.visible ? chargeApplyButton.left : parent.right
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  wrapMode: Text.Wrap
+                  textFormat: Text.PlainText
+                  text: root.chargeNote
+                  color: root.chargeNoteTone === "urgent" ? Commons.Color.urgent
+                    : (root.chargeNoteTone === "warning" ? Commons.Color.warning : root.bar.foreground)
+                  opacity: root.chargeNoteTone === "" ? 0.6 : 1
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+
+                Button {
+                  id: chargeApplyButton
+                  visible: root.chargeApplyShown
+                  enabled: !root.chargeApplying
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.tr("omapowerplan.apply")
+                  fontSize: Style.font.bodySmall
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  bordered: true
+                  hasCursor: root.hasCursor("charge:apply", 0)
+                  onHovered: function(h) {
+                    if (!h) return
+                    root.cursorActive = true
+                    root.focusRow = "charge:apply"
+                    root.focusCol = 0
+                  }
+                  onClicked: root.applyCharge()
+                }
+              }
+            }
+
             Text {
               visible: root.chargeLimitError !== ""
               text: root.chargeLimitError
@@ -1740,6 +1929,7 @@ Panel {
             readonly property real labelWidth: {
               var texts = root.planRows.map(function(key) { return root.rowLabel(key) })
                 .concat(root.ruleKinds.map(function(kind) { return root.tr("omapowerplan.rule." + kind) }))
+                .concat(root.chargeEditorShown ? [root.tr("omapowerplan.chargeLimit.end"), root.tr("omapowerplan.chargeLimit.start")] : [])
               var widest = 0
               for (var i = 0; i < texts.length; i++) widest = Math.max(widest, labelMetrics.advanceWidth(texts[i]))
               return Math.min(width / 3, Math.max(Style.space(104), Math.ceil(widest) + Style.space(6)))
