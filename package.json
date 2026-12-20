@@ -1,6 +1,6 @@
 {
   "name": "omapowerplan",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "description": "Battery and power plans per power source for the Omarchy shell.",
   "scripts": {
