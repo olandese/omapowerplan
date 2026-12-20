@@ -2,6 +2,8 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import "Model.js" as Model
+import "TimeLimit.js" as TimeLimit
+import "bridge" as OmapowerplanBridge
 
 // From Sandman by Pierre Berube (MIT, see THIRD_PARTY_NOTICES.md).
 //
@@ -109,11 +111,11 @@ Item {
         root.displayWakePending = false
         return
       }
-      displayOffProcess.command = ["hyprctl", "dispatch", "hl.dsp.dpms({ action = \"off\", monitor = \"" + root.internalDisplay + "\" })"]
+      displayOffProcess.command = TimeLimit.limited("change", ["hyprctl", "dispatch", "hl.dsp.dpms({ action = \"off\", monitor = \"" + root.internalDisplay + "\" })"])
       displayOffProcess.running = true
     } else if (action === "enable") {
       if (active === false) return
-      displayOnProcess.command = ["hyprctl", "dispatch", "hl.dsp.dpms({ action = \"enable\", monitor = \"" + root.internalDisplay + "\" })"]
+      displayOnProcess.command = TimeLimit.limited("change", ["hyprctl", "dispatch", "hl.dsp.dpms({ action = \"enable\", monitor = \"" + root.internalDisplay + "\" })"])
       displayOnProcess.running = true
     }
   }
@@ -137,7 +139,8 @@ Item {
       root.errorOccurred("Suspend then hibernate is not available on this computer")
       return
     }
-    // The helper falls back to plain suspend while an eGPU is attached.
+    // The helper falls back to plain suspend while an eGPU is attached. No
+    // time limit: the request must not be cut while the computer acts on it.
     powerProcess.command = effectiveAction === "suspend-then-hibernate"
       ? ["python3", root.helperPath, "sleep", "--hibernate-after"]
       : ["systemctl", effectiveAction]
@@ -172,63 +175,62 @@ Item {
   onManagedChanged: ensureMonitorRunning()
   onPresentChanged: ensureMonitorRunning()
 
+  // The output of a one-off command is read once it has exited (the stream
+  // ends first): a run stopped at its time limit leaves the last values as
+  // they were, and whatever it printed is not read.
   Process {
     id: capabilityProcess
-    command: ["busctl", "get-property", "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower", "LidIsPresent", "LidIsClosed"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var values = String(text).match(/b\s+(true|false)/g) || []
-        root.present = values.length > 0 && values[0].indexOf("true") >= 0
-        if (values.length > 1) root.applyState(values[1].indexOf("true") >= 0)
-      }
+    command: TimeLimit.limited("query", ["busctl", "get-property", "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower", "LidIsPresent", "LidIsClosed"])
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      if (OmapowerplanBridge.Bridge.timedOut("lid.capabilityProcess", capabilityProcess, exitCode, exitStatus)) return
+      var values = String(capabilityProcess.stdout.text).match(/b\s+(true|false)/g) || []
+      root.present = values.length > 0 && values[0].indexOf("true") >= 0
+      if (values.length > 1) root.applyState(values[1].indexOf("true") >= 0)
     }
     Component.onCompleted: running = true
   }
 
   Process {
     id: hibernateCapabilityProcess
-    command: ["busctl", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "CanHibernate"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var match = String(text).match(/"([^"]+)"/)
-        root.hibernateCapability = match ? match[1] : "unknown"
-      }
+    command: TimeLimit.limited("query", ["busctl", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "CanHibernate"])
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      if (OmapowerplanBridge.Bridge.timedOut("lid.hibernateCapabilityProcess", hibernateCapabilityProcess, exitCode, exitStatus)) return
+      var match = String(hibernateCapabilityProcess.stdout.text).match(/"([^"]+)"/)
+      root.hibernateCapability = match ? match[1] : "unknown"
     }
     Component.onCompleted: running = true
   }
 
   Process {
     id: suspendThenHibernateCapabilityProcess
-    command: ["busctl", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "CanSuspendThenHibernate"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var match = String(text).match(/"([^"]+)"/)
-        root.suspendThenHibernateCapability = match ? match[1] : "unknown"
-      }
+    command: TimeLimit.limited("query", ["busctl", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "CanSuspendThenHibernate"])
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      if (OmapowerplanBridge.Bridge.timedOut("lid.suspendThenHibernateCapabilityProcess", suspendThenHibernateCapabilityProcess, exitCode, exitStatus)) return
+      var match = String(suspendThenHibernateCapabilityProcess.stdout.text).match(/"([^"]+)"/)
+      root.suspendThenHibernateCapability = match ? match[1] : "unknown"
     }
     Component.onCompleted: running = true
   }
 
   Process {
     id: internalDisplayProcess
-    command: ["hyprctl", "monitors", "all", "-j"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        try {
-          var monitors = JSON.parse(String(text))
-          for (var i = 0; i < monitors.length; i++) {
-            var name = String(monitors[i].name || "")
-            if (/^(eDP|LVDS|DSI)/i.test(name)) {
-              root.internalDisplay = name
-              break
-            }
+    command: TimeLimit.limited("query", ["hyprctl", "monitors", "all", "-j"])
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      if (OmapowerplanBridge.Bridge.timedOut("lid.internalDisplayProcess", internalDisplayProcess, exitCode, exitStatus)) return
+      try {
+        var monitors = JSON.parse(String(internalDisplayProcess.stdout.text))
+        for (var i = 0; i < monitors.length; i++) {
+          var name = String(monitors[i].name || "")
+          if (/^(eDP|LVDS|DSI)/i.test(name)) {
+            root.internalDisplay = name
+            break
           }
-        } catch (error) {
         }
+      } catch (error) {
       }
     }
     Component.onCompleted: running = true
@@ -243,10 +245,13 @@ Item {
 
   Process {
     id: stateQueryProcess
-    command: ["busctl", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "LidClosed"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: root.applyState(/b\s+true/.test(String(text)))
+    command: TimeLimit.limited("query", ["busctl", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "LidClosed"])
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      // Stopped at its time limit, the lid stays as last known: an empty
+      // answer would otherwise read as open.
+      if (OmapowerplanBridge.Bridge.timedOut("lid.stateQueryProcess", stateQueryProcess, exitCode, exitStatus)) return
+      root.applyState(/b\s+true/.test(String(stateQueryProcess.stdout.text)))
     }
   }
 
@@ -267,6 +272,8 @@ Item {
     onTriggered: root.ensureMonitorRunning()
   }
 
+  // No time limit: it runs for as long as Omapowerplan handles the lid,
+  // holding logind's inhibitor and watching for lid events.
   Process {
     id: monitorProcess
     command: ["systemd-inhibit", "--what=" + root.inhibitorWhat, "--who=Omapowerplan", "--why=Handle the configured lid-close action", "--mode=block", "gdbus", "monitor", "--system", "--dest", "org.freedesktop.login1", "--object-path", "/org/freedesktop/login1"]
@@ -284,28 +291,30 @@ Item {
 
   Process {
     id: activeDisplayProcess
-    command: ["hyprctl", "monitors", "-j"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        // Unparsable output stays null so the dispatch still reports failure.
-        var active = null
+    command: TimeLimit.limited("query", ["hyprctl", "monitors", "-j"])
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      // Unparsable output, or none in time, stays null so the dispatch still
+      // runs and reports failure.
+      var active = null
+      if (!OmapowerplanBridge.Bridge.timedOut("lid.activeDisplayProcess", activeDisplayProcess, exitCode, exitStatus)) {
         try {
-          var monitors = JSON.parse(String(text))
+          var monitors = JSON.parse(String(activeDisplayProcess.stdout.text))
           active = false
           for (var i = 0; i < monitors.length; i++) {
             if (String(monitors[i].name || "") === root.internalDisplay && monitors[i].disabled !== true) active = true
           }
         } catch (error) {
         }
-        root.dispatchDisplayAction(active)
       }
+      root.dispatchDisplayAction(active)
     }
   }
 
   Process {
     id: displayOffProcess
-    onExited: function(exitCode) {
+    onExited: function(exitCode, exitStatus) {
+      OmapowerplanBridge.Bridge.timedOut("lid.displayOffProcess", displayOffProcess, exitCode, exitStatus)
       if (exitCode !== 0) {
         root.displayOff = false
         root.errorOccurred("Could not turn the laptop display off")
@@ -314,8 +323,14 @@ Item {
     }
   }
 
-  Process { id: displayOnProcess }
+  Process {
+    id: displayOnProcess
+    onExited: function(exitCode, exitStatus) {
+      OmapowerplanBridge.Bridge.timedOut("lid.displayOnProcess", displayOnProcess, exitCode, exitStatus)
+    }
+  }
 
+  // No time limit (see requestPowerAction).
   Process {
     id: powerProcess
     onExited: function(exitCode) {

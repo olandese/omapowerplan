@@ -5,6 +5,7 @@ import Quickshell.Io
 import Quickshell.Services.UPower
 import Quickshell.Wayland
 import "Model.js" as Model
+import "TimeLimit.js" as TimeLimit
 import "bridge" as OmapowerplanBridge
 
 // Omapowerplan's engine. The idle cycle (screensaver grace, displays off, sleep,
@@ -156,8 +157,8 @@ Item {
     // omarchy-powerprofiles-set switches as it saves, so it is only right for
     // the source in use; the helper just saves the other one.
     profileProcess.command = source === root.powerSource
-      ? ["omarchy-powerprofiles-set", source, profile]
-      : ["python3", root.helperPath, "set-power-profile", source, profile]
+      ? TimeLimit.limited("change", ["omarchy-powerprofiles-set", source, profile])
+      : TimeLimit.limited("helper", ["python3", root.helperPath, "set-power-profile", source, profile])
     profileProcess.running = true
     return true
   }
@@ -168,8 +169,8 @@ Item {
   function overrideProfile(profile) {
     if (root.availableProfiles.indexOf(profile) < 0 || profileProcess.running) return false
     root.profileError = ""
-    profileProcess.command = ["busctl", "set-property", "net.hadess.PowerProfiles", "/net/hadess/PowerProfiles",
-      "net.hadess.PowerProfiles", "ActiveProfile", "s", profile]
+    profileProcess.command = TimeLimit.limited("change", ["busctl", "set-property", "net.hadess.PowerProfiles",
+      "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles", "ActiveProfile", "s", profile])
     profileProcess.running = true
     return true
   }
@@ -205,18 +206,20 @@ Item {
     var level = String(root.batteryPercent) + "%"
     var steps = []
     var notify = function(headline, description) {
-      steps.push(["omarchy-notification-send", "--app-name", "Omapowerplan", "-g", "󰂃",
-        "-u", "critical", headline, description])
+      steps.push(TimeLimit.limited("omarchy", ["omarchy-notification-send", "--app-name", "Omapowerplan", "-g", "󰂃",
+        "-u", "critical", headline, description]))
     }
     if (kind === "low") {
       if (action === "saver" || action === "saver-notify") {
-        steps.push(["busctl", "set-property", "net.hadess.PowerProfiles", "/net/hadess/PowerProfiles",
-          "net.hadess.PowerProfiles", "ActiveProfile", "s", "power-saver"])
+        steps.push(TimeLimit.limited("change", ["busctl", "set-property", "net.hadess.PowerProfiles",
+          "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles", "ActiveProfile", "s", "power-saver"]))
       }
       if (action === "notify") notify("Battery low", level + " left")
       if (action === "saver-notify") notify("Battery low", level + " left. Switched to Power saver.")
     } else {
       if (action === "notify") notify("Battery critical", level + " left. Plug in now.")
+      // Going to sleep, hibernating and shutting down have no time limit:
+      // the request must not be cut while the computer acts on it.
       if (action === "sleep") {
         notify("Battery critical", level + " left. Going to sleep.")
         steps.push(["python3", root.helperPath, "sleep"])
@@ -286,7 +289,7 @@ Item {
     root.saving = true
     root.lastError = ""
     root.currentHelperCheck = next.checkSleep
-    settingsProcess.command = ["python3", root.helperPath].concat(next.args)
+    settingsProcess.command = TimeLimit.limited("helper", ["python3", root.helperPath].concat(next.args))
     settingsProcess.running = true
   }
 
@@ -343,8 +346,8 @@ Item {
       root.sleepCheckPending = true
       return
     }
-    sleepCheckProcess.command = ["python3", root.helperPath, "hibernate-check",
-      "--battery", root.batteryPresent ? "yes" : "no"]
+    sleepCheckProcess.command = TimeLimit.limited("helper", ["python3", root.helperPath, "hibernate-check",
+      "--battery", root.batteryPresent ? "yes" : "no"])
     sleepCheckProcess.running = true
   }
 
@@ -359,6 +362,7 @@ Item {
     var onAc = !(desired && desired.onAC === false)
     root.lastError = ""
     root.applyingSleepConfig = true
+    // No time limit: pkexec waits for the user to type the password.
     hibernateConfigProcess.command = Model.sleepConfigCommand(delay, onAc)
     hibernateConfigProcess.running = true
     return true
@@ -370,6 +374,7 @@ Item {
 
   // Omarchy's own setup, in a terminal: it asks for the password, shows how
   // much disk it will use, rebuilds the boot image and offers to restart.
+  // Detached and waiting for the user, so it has no time limit.
   function setUpHibernation() {
     if (!root.hibernateSetupAvailable) return false
     Quickshell.execDetached(["env", "-u", "MALLOC_CONF", "bash", "-lc", 'exec "$@"', "bash",
@@ -512,7 +517,7 @@ Item {
     // Omarchy switches the profile on UPower's word; when UPower missed the
     // change, switch to the source's profile here.
     if (root.engine && root.onBattery !== root.upowerOnBattery && !profileProcess.running) {
-      profileProcess.command = ["omarchy-powerprofiles-set", root.powerSource]
+      profileProcess.command = TimeLimit.limited("change", ["omarchy-powerprofiles-set", root.powerSource])
       profileProcess.running = true
     }
     checkBattery()
@@ -572,7 +577,8 @@ Item {
     if (!root.sleepEnabled || !root.idleAllowed || suspendProcess.running) return
     root.suspendPending = true
     root.lastError = ""
-    // --idle: back off while an application holds a sleep inhibitor.
+    // --idle: back off while an application holds a sleep inhibitor. No time
+    // limit: the request must not be cut while the computer goes to sleep.
     suspendProcess.command = ["python3", root.helperPath, "sleep", "--idle"]
       .concat(root.hibernateAfterSleep ? ["--hibernate-after"] : [])
     suspendProcess.running = true
@@ -596,22 +602,24 @@ Item {
     onErrorOccurred: function(message) { root.lastError = message }
   }
 
+  // The output of a one-off command is read once it has exited (the stream
+  // ends first): a run stopped at its time limit leaves the last values as
+  // they were, and whatever it printed is not read.
   Process {
     id: hibernateDiagnosticProcess
-    command: ["python3", root.helperPath, "diagnose-hibernate"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        try {
-          var result = JSON.parse(String(text))
-          root.hibernateDiagnostic = String(result.summary || "")
-          root.hibernateReason = String(result.reason || "unknown")
-          root.hibernateSetupAvailable = result.setup === true
-        } catch (error) {
-          root.hibernateDiagnostic = ""
-          root.hibernateReason = "unknown"
-          root.hibernateSetupAvailable = false
-        }
+    command: TimeLimit.limited("helper", ["python3", root.helperPath, "diagnose-hibernate"])
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      if (OmapowerplanBridge.Bridge.timedOut("hibernateDiagnosticProcess", hibernateDiagnosticProcess, exitCode, exitStatus)) return
+      try {
+        var result = JSON.parse(String(hibernateDiagnosticProcess.stdout.text))
+        root.hibernateDiagnostic = String(result.summary || "")
+        root.hibernateReason = String(result.reason || "unknown")
+        root.hibernateSetupAvailable = result.setup === true
+      } catch (error) {
+        root.hibernateDiagnostic = ""
+        root.hibernateReason = "unknown"
+        root.hibernateSetupAvailable = false
       }
     }
     Component.onCompleted: running = true
@@ -619,34 +627,36 @@ Item {
 
   Process {
     id: sleepCheckProcess
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var status = null
-        try { status = JSON.parse(String(text)) } catch (error) { status = null }
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      var timedOut = OmapowerplanBridge.Bridge.timedOut("sleepCheckProcess", sleepCheckProcess, exitCode, exitStatus)
+      var status = root.sleepConfigStatus
+      if (!timedOut) {
+        try { status = JSON.parse(String(sleepCheckProcess.stdout.text)) } catch (error) { status = null }
         root.sleepConfigStatus = status
-        if (root.sleepCheckPending) return
-        var wanted = root.applySleepConfigWanted
-        root.applySleepConfigWanted = false
-        if (wanted && status && status.known && !status.matches && status.fixable) root.applySleepConfig()
       }
-    }
-    onExited: {
-      if (!root.sleepCheckPending) return
-      root.sleepCheckPending = false
-      Qt.callLater(function() { root.checkSleepConfig(false) })
+      if (root.sleepCheckPending) {
+        root.sleepCheckPending = false
+        Qt.callLater(function() { root.checkSleepConfig(false) })
+        return
+      }
+      var wanted = root.applySleepConfigWanted
+      root.applySleepConfigWanted = false
+      // A hibernate change waited on this check to be written to systemd.
+      if (timedOut && wanted)
+        root.lastError = "The hibernate setting may not be applied yet: checking it took too long"
+      else if (wanted && status && status.known && !status.matches && status.fixable) root.applySleepConfig()
     }
   }
 
   Process {
     id: initializeProcess
-    command: ["python3", root.helperPath, "init"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: root.configState = Model.parseConfig(text)
-    }
+    command: TimeLimit.limited("helper", ["python3", root.helperPath, "init"])
+    stdout: StdioCollector { waitForEnd: true }
     // Started by startEngine(), so an idle copy never writes the settings.
-    onExited: function(exitCode) {
+    onExited: function(exitCode, exitStatus) {
+      if (!OmapowerplanBridge.Bridge.timedOut("initializeProcess", initializeProcess, exitCode, exitStatus))
+        root.configState = Model.parseConfig(initializeProcess.stdout.text)
       if (exitCode !== 0) root.lastError = "Could not initialize Omapowerplan settings"
       root.configLoaded = true
       configFile.reload()
@@ -656,6 +666,7 @@ Item {
     }
   }
 
+  // No time limit (see applySleepConfig).
   Process {
     id: hibernateConfigProcess
     stderr: SplitParser { onRead: function(line) { console.info("omapowerplan: " + line) } }
@@ -673,14 +684,16 @@ Item {
 
   Process {
     id: settingsProcess
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: if (String(text).trim() !== "") root.configState = Model.parseConfig(text)
-    }
+    stdout: StdioCollector { waitForEnd: true }
     stderr: SplitParser { onRead: function(line) { console.info(line) } }
-    onExited: function(exitCode) {
+    onExited: function(exitCode, exitStatus) {
+      var timedOut = OmapowerplanBridge.Bridge.timedOut("settingsProcess", settingsProcess, exitCode, exitStatus)
+      var output = String(settingsProcess.stdout.text)
+      if (!timedOut && output.trim() !== "") root.configState = Model.parseConfig(output)
       root.saving = false
-      if (exitCode !== 0) root.lastError = "Could not save that setting"
+      // The file is read again below, so the panel shows what was saved.
+      if (timedOut) root.lastError = "Saving that setting took too long and was stopped"
+      else if (exitCode !== 0) root.lastError = "Could not save that setting"
       else if (root.currentHelperCheck) root.checkSleepConfig(true)
       root.currentHelperCheck = false
       configFile.reload()
@@ -700,14 +713,13 @@ Item {
 
   Process {
     id: profileListProcess
-    command: ["omarchy-powerprofiles-list"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var names = String(text).split("\n").map(function(line) { return line.trim() })
-          .filter(function(line) { return line !== "" })
-        if (names.length > 0) root.availableProfiles = names
-      }
+    command: TimeLimit.limited("omarchy", ["omarchy-powerprofiles-list"])
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      if (OmapowerplanBridge.Bridge.timedOut("profileListProcess", profileListProcess, exitCode, exitStatus)) return
+      var names = String(profileListProcess.stdout.text).split("\n").map(function(line) { return line.trim() })
+        .filter(function(line) { return line !== "" })
+      if (names.length > 0) root.availableProfiles = names
     }
     Component.onCompleted: running = true
   }
@@ -730,16 +742,15 @@ Item {
 
   Process {
     id: linePowerProcess
-    command: ["python3", root.helperPath, "line-power"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var result = null
-        try { result = JSON.parse(String(text)) } catch (error) { result = null }
-        var gone = !!(result && result.known && !result.online)
-        if (gone && !root.chargerGone) console.info("omapowerplan: UPower says plugged in, but no charger is online; using the battery plan")
-        root.chargerGone = root.sourceInDoubt && gone
-      }
+    command: TimeLimit.limited("helper", ["python3", root.helperPath, "line-power"])
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      if (OmapowerplanBridge.Bridge.timedOut("linePowerProcess", linePowerProcess, exitCode, exitStatus)) return
+      var result = null
+      try { result = JSON.parse(String(linePowerProcess.stdout.text)) } catch (error) { result = null }
+      var gone = !!(result && result.known && !result.online)
+      if (gone && !root.chargerGone) console.info("omapowerplan: UPower says plugged in, but no charger is online; using the battery plan")
+      root.chargerGone = root.sourceInDoubt && gone
     }
   }
 
@@ -755,8 +766,10 @@ Item {
   Process {
     id: profileProcess
     stderr: SplitParser { onRead: function(line) { console.info("omapowerplan: " + line) } }
-    onExited: function(exitCode) {
-      if (exitCode !== 0) root.profileError = "Could not change the power profile"
+    onExited: function(exitCode, exitStatus) {
+      if (OmapowerplanBridge.Bridge.timedOut("profileProcess", profileProcess, exitCode, exitStatus))
+        root.profileError = "Changing the power profile took too long and was stopped"
+      else if (exitCode !== 0) root.profileError = "Could not change the power profile"
       root.reloadProfiles()
     }
   }
@@ -771,16 +784,21 @@ Item {
   Process {
     id: batteryActionProcess
     stderr: SplitParser { onRead: function(line) { console.info("omapowerplan: " + line) } }
-    onExited: Qt.callLater(root.pumpBatteryActions)
+    onExited: function(exitCode, exitStatus) {
+      OmapowerplanBridge.Bridge.timedOut("batteryActionProcess", batteryActionProcess, exitCode, exitStatus)
+      Qt.callLater(root.pumpBatteryActions)
+    }
   }
 
   Process {
     id: stayAwakeProbe
     // Create the directory so the watcher below has something to watch.
-    command: ["sh", "-c", "mkdir -p \"$1\" && test -e \"$2\"", "sh",
-      root.stayAwakeStateDir, root.stayAwakeStatePath]
-    onExited: function(exitCode) {
-      root.applyStayAwake(exitCode === 0)
+    command: TimeLimit.limited("query", ["sh", "-c", "mkdir -p \"$1\" && test -e \"$2\"", "sh",
+      root.stayAwakeStateDir, root.stayAwakeStatePath])
+    onExited: function(exitCode, exitStatus) {
+      // Stopped at its time limit, Stay Awake stays as it was (or unknown).
+      if (!OmapowerplanBridge.Bridge.timedOut("stayAwakeProbe", stayAwakeProbe, exitCode, exitStatus))
+        root.applyStayAwake(exitCode === 0)
       stayAwakeDirWatcher.reload()
     }
   }
@@ -851,13 +869,13 @@ Item {
 
   Process {
     id: lockProbe
-    command: ["omarchy-shell", "lock", "isLocked"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        root.sessionLocked = String(text).trim() === "true"
-        root.finishCancelCheck()
-      }
+    command: TimeLimit.limited("omarchy", ["omarchy-shell", "lock", "isLocked"])
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      // Stopped at its time limit, the last known state decides.
+      if (!OmapowerplanBridge.Bridge.timedOut("lockProbe", lockProbe, exitCode, exitStatus))
+        root.sessionLocked = String(lockProbe.stdout.text).trim() === "true"
+      root.finishCancelCheck()
     }
   }
 
@@ -882,8 +900,9 @@ Item {
   // the displays would toggle them back off.
   Process {
     id: displayOffProcess
-    command: ["bash", "-lc", "hyprctl dispatch 'hl.dsp.dpms({ action = \"off\" })' || hyprctl dispatch dpms off"]
-    onExited: function(exitCode) {
+    command: TimeLimit.limited("change", ["bash", "-lc", "hyprctl dispatch 'hl.dsp.dpms({ action = \"off\" })' || hyprctl dispatch dpms off"])
+    onExited: function(exitCode, exitStatus) {
+      OmapowerplanBridge.Bridge.timedOut("displayOffProcess", displayOffProcess, exitCode, exitStatus)
       if (exitCode !== 0) {
         root.displaysOff = false
         root.lastError = "Could not turn the displays off"
@@ -893,10 +912,14 @@ Item {
 
   Process {
     id: displayOnProcess
-    command: ["bash", "-lc", "hyprctl dispatch 'hl.dsp.dpms({ action = \"on\" })' || hyprctl dispatch dpms on"]
-    onExited: lidService.reapplyAfterGlobalDisplayOn()
+    command: TimeLimit.limited("change", ["bash", "-lc", "hyprctl dispatch 'hl.dsp.dpms({ action = \"on\" })' || hyprctl dispatch dpms on"])
+    onExited: function(exitCode, exitStatus) {
+      OmapowerplanBridge.Bridge.timedOut("displayOnProcess", displayOnProcess, exitCode, exitStatus)
+      lidService.reapplyAfterGlobalDisplayOn()
+    }
   }
 
+  // No time limit (see requestSuspend).
   Process {
     id: suspendProcess
     command: ["systemctl", "suspend"]
@@ -952,6 +975,8 @@ Item {
         screensaverWindows: root.screensaverWindowCount,
         saving: root.saving,
         suspendPending: root.suspendPending,
+        // Commands stopped at their time limit: a count for each, and the last.
+        timeLimitHits: OmapowerplanBridge.Bridge.timeLimitHits,
         error: root.lastError
       })
     }

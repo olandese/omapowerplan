@@ -7,6 +7,7 @@ import qs.Commons as Commons
 import qs.Ui
 import "PowerModel.js" as PowerModel
 import "Model.js" as Model
+import "TimeLimit.js" as TimeLimit
 import "bridge" as OmapowerplanBridge
 
 // The bar icon and its panel. The battery part (hero, charge bar, stats,
@@ -754,7 +755,7 @@ Panel {
     chargeLimitError = ""
     activeChargeLimit = mode
     if (mode === "off" && focusRow === "topup") focusRow = "limit"
-    limitProc.command = ["omarchy-battery-limit", mode]
+    limitProc.command = TimeLimit.limited("change", ["omarchy-battery-limit", mode])
     limitProc.running = true
   }
 
@@ -786,61 +787,65 @@ Panel {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
+  // The output of a one-off command is read once it has exited (the stream
+  // ends first): a run stopped at its time limit leaves the last values as
+  // they were, and whatever it printed is not read. The next refresh asks again.
   Process {
     id: kernelLimitProc
-    command: ["python3", root.helperPath, "charge-limit"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        try { root.kernelLimit = JSON.parse(String(text)) || {} } catch (error) { root.kernelLimit = {} }
-      }
+    command: TimeLimit.limited("helper", ["python3", root.helperPath, "charge-limit"])
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      if (OmapowerplanBridge.Bridge.timedOut("panel.kernelLimitProc", kernelLimitProc, exitCode, exitStatus)) return
+      try { root.kernelLimit = JSON.parse(String(kernelLimitProc.stdout.text)) || {} } catch (error) { root.kernelLimit = {} }
     }
   }
 
   Process {
     id: lidPolicyProc
-    command: ["python3", root.helperPath, "lid-policy"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        try { root.lidPolicy = JSON.parse(String(text)) || null } catch (error) { root.lidPolicy = null }
-      }
+    command: TimeLimit.limited("helper", ["python3", root.helperPath, "lid-policy"])
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      if (OmapowerplanBridge.Bridge.timedOut("panel.lidPolicyProc", lidPolicyProc, exitCode, exitStatus)) return
+      try { root.lidPolicy = JSON.parse(String(lidPolicyProc.stdout.text)) || null } catch (error) { root.lidPolicy = null }
     }
   }
 
   Process {
     id: upowerPolicyProc
-    command: ["python3", root.helperPath, "upower-policy"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        try { root.upowerPolicy = JSON.parse(String(text)) || null } catch (error) { root.upowerPolicy = null }
-      }
+    command: TimeLimit.limited("helper", ["python3", root.helperPath, "upower-policy"])
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      if (OmapowerplanBridge.Bridge.timedOut("panel.upowerPolicyProc", upowerPolicyProc, exitCode, exitStatus)) return
+      try { root.upowerPolicy = JSON.parse(String(upowerPolicyProc.stdout.text)) || null } catch (error) { root.upowerPolicy = null }
     }
   }
 
   // The lock screen's own display-off delay (see displayCap).
   Process {
     id: lockStatusProc
-    command: ["omarchy-shell", "lock", "status"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: root.lockBlankSeconds = Model.lockBlankSeconds(text)
+    command: TimeLimit.limited("omarchy", ["omarchy-shell", "lock", "status"])
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      if (OmapowerplanBridge.Bridge.timedOut("panel.lockStatusProc", lockStatusProc, exitCode, exitStatus)) return
+      root.lockBlankSeconds = Model.lockBlankSeconds(lockStatusProc.stdout.text)
     }
   }
 
   Process {
     id: batteryProc
-    command: ["omarchy-battery-status", "--shell"]
-    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.updateBatteryInfo(text) }
-    onExited: {
+    command: TimeLimit.limited("omarchy", ["omarchy-battery-status", "--shell"])
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      if (!OmapowerplanBridge.Bridge.timedOut("panel.batteryProc", batteryProc, exitCode, exitStatus))
+        root.updateBatteryInfo(batteryProc.stdout.text)
       if (root.batteryRefreshPending) Qt.callLater(root.refreshBatteryInfo)
     }
   }
 
   Process {
     id: limitProc
-    onExited: function(exitCode) {
+    onExited: function(exitCode, exitStatus) {
+      OmapowerplanBridge.Bridge.timedOut("panel.limitProc", limitProc, exitCode, exitStatus)
       root.chargeLimitError = exitCode !== 0 ? root.tr("power.chargeLimitFailed") : ""
       root.refreshBatteryInfo()
     }

@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -958,6 +959,8 @@ def request_sleep(hibernate_after_sleep: bool, idle: bool = False) -> int:
             file=sys.stderr,
         )
     systemctl = os.environ.get("OMAPOWERPLAN_SYSTEMCTL", "systemctl")
+    # The one command without a timeout: the request must not be cut while
+    # the computer goes to sleep, and polkit may ask for a password first.
     return subprocess.run([systemctl, action], check=False).returncode
 
 
@@ -1243,10 +1246,21 @@ def lid_policy() -> dict[str, Any]:
     return {**settings, "locks": not passwordless}
 
 
+def exit_on_terminate() -> None:
+    """End the helper through Python's own exit on SIGTERM.
+
+    The shell runs the helper under a time limit (TimeLimit.js), which stops
+    it with SIGTERM. Exiting this way runs the `finally` blocks, so a write cut
+    off midway removes its temporary file (atomic_write_text).
+    """
+    signal.signal(signal.SIGTERM, lambda signum, _frame: sys.exit(128 + signum))
+
+
 def main() -> int:
     args = parser().parse_args()
     if args.command == "sleep":
         return request_sleep(args.hibernate_after, args.idle)
+    exit_on_terminate()
     try:
         if args.command == "init":
             config = initialize()

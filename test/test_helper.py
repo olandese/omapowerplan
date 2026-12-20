@@ -1,7 +1,10 @@
+import ast
 import json
 import os
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -757,6 +760,46 @@ class OmapowerplanHelperTest(unittest.TestCase):
     def test_line_power_unknown_without_chargers(self):
         self.power_supplies({"BAT0": {"type": "Battery"}})
         self.assertEqual(self.run_helper("line-power"), {"known": False, "online": False})
+
+    def test_a_term_from_the_time_limit_ends_the_helper_through_python(self):
+        # The settings file is a FIFO, so reading it waits until this test
+        # writes; the helper is stopped while it waits.
+        fifo = self.config.parent / "fifo.json"
+        os.mkfifo(fifo)
+        self.environment["OMAPOWERPLAN_CONFIG_PATH"] = str(fifo)
+        helper = subprocess.Popen(["python3", str(HELPER), "get"], env=self.environment,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        writer = None
+        try:
+            # A writer can open the FIFO only once the helper has it open to read.
+            deadline = time.monotonic() + 10
+            while writer is None:
+                try:
+                    writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                except OSError:
+                    self.assertLess(time.monotonic(), deadline, "the helper never read its settings")
+                    time.sleep(0.01)
+            helper.send_signal(signal.SIGTERM)
+            self.assertEqual(helper.wait(timeout=10), 128 + signal.SIGTERM)
+        finally:
+            if writer is not None:
+                os.close(writer)
+            helper.kill()
+            helper.wait()
+
+    def test_every_command_the_helper_runs_has_a_timeout(self):
+        # Only the request to sleep runs without one (see request_sleep).
+        tree = ast.parse(HELPER.read_text(encoding="utf-8"))
+        unlimited = []
+        for function in ast.walk(tree):
+            if not isinstance(function, ast.FunctionDef):
+                continue
+            for call in ast.walk(function):
+                if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                        and isinstance(call.func.value, ast.Name) and call.func.value.id == "subprocess"
+                        and not any(keyword.arg == "timeout" for keyword in call.keywords)):
+                    unlimited.append(function.name)
+        self.assertEqual(unlimited, ["request_sleep"])
 
 
 class SleepActionTest(unittest.TestCase):
