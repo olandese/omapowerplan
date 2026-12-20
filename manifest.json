@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "olandese.omapowerplan",
   "name": "Omapowerplan",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "author": "Marco Mansi",
   "license": "MIT",
   "description": "Battery and power plans per power source: profile, keyboard light, screensaver, displays off, lock, sleep, hibernate, lid, and what to do when the battery runs low or has charged.",
