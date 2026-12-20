@@ -195,6 +195,39 @@ Panel {
     return tr("omapowerplan.sleepConfig.pending")
   }
 
+  // ---------- What a sleep costs (the service's sleep log) ----------
+  // Shown under the Hibernate row: what a night in light sleep costs here is
+  // what its choices (Off, Low battery, a delay) are weighed against.
+  readonly property var sleeps: service && service.sleepLog && Array.isArray(service.sleepLog.sleeps)
+    ? service.sleepLog.sleeps : []
+  readonly property var lastSleep: batteryPresent ? Model.lastSleep(sleeps) : null
+  readonly property var lightSleepDrain: batteryPresent ? Model.lightSleepDrain(sleeps) : null
+
+  function sleepPercent(value) { return Commons.I18n.formatNumber(Model.roundedPercent(value)) + "%" }
+
+  readonly property string lastSleepText: {
+    var sleep = lastSleep
+    if (!sleep) return ""
+    if (sleep.kind === "no-resume") return tr("omapowerplan.sleep.noResume")
+    var length = usageDuration(Math.max(0, Number(sleep.end) - Number(sleep.start)))
+    var text
+    if (sleep.power === "ac") text = tr("omapowerplan.sleep.lastPluggedIn").arg(length)
+    else if (["plugged-in", "unplugged", "mixed"].indexOf(sleep.power) >= 0) text = tr("omapowerplan.sleep.chargerChanged").arg(length)
+    else if (typeof sleep.from !== "number" || typeof sleep.to !== "number") text = tr("omapowerplan.sleep.last").arg(length)
+    else if (typeof sleep.rate === "number" && sleep.kind !== "both")
+      text = tr("omapowerplan.sleep.lastRate").arg(length).arg(sleepPercent(sleep.from - sleep.to)).arg(sleepPercent(sleep.rate))
+    else text = tr("omapowerplan.sleep.lastDrop").arg(length).arg(sleepPercent(sleep.from - sleep.to))
+    // How it slept, when Hibernate could have made a difference.
+    if (sleep.kind === "both" && typeof sleep.hibernatedAt === "number")
+      text += " " + tr("omapowerplan.sleep.hibernatedAfter").arg(usageDuration(sleep.hibernatedAt - sleep.start))
+    else if (sleep.kind === "hibernate") text += " " + tr("omapowerplan.sleep.hibernated")
+    else if (sleep.kind === "unknown" && hibernateUsable) text += " " + tr("omapowerplan.sleep.kindUnknown")
+    return text
+  }
+  readonly property string lightSleepText: lightSleepDrain
+    ? tr("omapowerplan.sleep.typical").arg(sleepPercent(lightSleepDrain.perHour)).arg(Commons.I18n.formatNumber(lightSleepDrain.count))
+    : ""
+
   function upowerStates() {
     return {
       Charging: UPowerDeviceState.Charging,
@@ -1900,6 +1933,24 @@ Panel {
                   root.focusCol = 0
                 }
                 onClicked: root.service.applySleepConfig()
+              }
+            }
+
+            // What the last sleep cost, and light sleep typically.
+            Repeater {
+              model: [
+                { text: root.lastSleepText, warn: !!root.lastSleep && root.lastSleep.kind === "no-resume" },
+                { text: root.lightSleepText, warn: false }
+              ]
+
+              InfoLabel {
+                required property var modelData
+                visible: root.planOpen && modelData.text !== ""
+                width: planSection.width
+                wrapMode: Text.WordWrap
+                text: modelData.text
+                color: modelData.warn ? Commons.Color.warning : root.bar.foreground
+                opacity: modelData.warn ? 1 : 0.6
               }
             }
 

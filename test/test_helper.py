@@ -852,5 +852,286 @@ class SleepActionTest(unittest.TestCase):
         self.assertEqual(self.sleep("--idle"), "suspend")
 
 
+SLEEP_START = "6bbd95ee977941e497c48be27c254128"
+SLEEP_STOP = "8811e6df2a8e40f58a94cea26f8ebf14"
+T0 = 1797762200
+
+
+def journal_entry(seconds, message_id, message, priority=6):
+    # The shape of `journalctl --output=json`.
+    return json.dumps({
+        "__REALTIME_TIMESTAMP": str(int(seconds * 1000000)),
+        "MESSAGE_ID": message_id,
+        "MESSAGE": message,
+        "PRIORITY": str(priority),
+        "SYSLOG_IDENTIFIER": "systemd-sleep",
+    })
+
+
+def slept(operation, start, end, failure=None):
+    entries = [journal_entry(start, SLEEP_START, f"Performing sleep operation '{operation}'...")]
+    if failure:
+        entries.append(journal_entry(end, SLEEP_STOP, f"Failed to put system to sleep. System resumed again: {failure}", 3))
+    else:
+        entries.append(journal_entry(end, SLEEP_STOP, f"System returned from sleep operation '{operation}'."))
+    return entries
+
+
+class SleepLogTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        base = Path(self.temporary.name)
+        self.log = base / "state" / "omapowerplan" / "sleep.json"
+        self.supplies = base / "power_supply"
+        self.battery = self.supplies / "BAT0"
+        self.battery.mkdir(parents=True)
+        (self.battery / "type").write_text("Battery\n", encoding="utf-8")
+        (self.battery / "present").write_text("1\n", encoding="utf-8")
+        (self.battery / "energy_full").write_text("75000000\n", encoding="utf-8")
+        self.charger = self.supplies / "AC"
+        self.charger.mkdir()
+        (self.charger / "type").write_text("Mains\n", encoding="utf-8")
+        self.journal = base / "journal.json"
+        self.journal.write_text("", encoding="utf-8")
+        self.boot = base / "boot_id"
+        self.boot.write_text("first-boot\n", encoding="utf-8")
+        self.set_energy(60.0)
+        self.set_charger(False)
+        self.environment = {
+            **os.environ,
+            "OMAPOWERPLAN_SLEEP_LOG_PATH": str(self.log),
+            "OMAPOWERPLAN_POWER_SUPPLY_PATH": str(self.supplies),
+            "OMAPOWERPLAN_JOURNAL_PATH": str(self.journal),
+            "OMAPOWERPLAN_BOOT_ID_PATH": str(self.boot),
+        }
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def set_energy(self, watt_hours):
+        (self.battery / "energy_now").write_text(f"{round(watt_hours * 1000000)}\n", encoding="utf-8")
+
+    def set_charger(self, online):
+        (self.charger / "online").write_text("1\n" if online else "0\n", encoding="utf-8")
+
+    def set_journal(self, *groups):
+        self.journal.write_text("\n".join(line for group in groups for line in group) + "\n", encoding="utf-8")
+
+    def step(self, step, at, *arguments):
+        completed = subprocess.run(
+            ["python3", str(HELPER), "sleep-log", step, "--at", str(at), *arguments],
+            env=self.environment,
+            check=True,
+            text=True,
+            capture_output=True,
+        )
+        return json.loads(completed.stdout)
+
+    def sleep_through(self, seconds, energy_after, journal=None):
+        """Begin, wake after `seconds`, then read the battery 10 s later."""
+        self.step("begin", T0)
+        self.set_journal(journal if journal is not None else slept("suspend", T0 + 2, T0 + seconds - 1))
+        self.step("wake", T0 + seconds)
+        self.set_energy(energy_after)
+        return self.step("end", T0 + seconds + 10)
+
+    def test_a_light_sleep_on_battery_gets_its_cost_and_rate(self):
+        log = self.sleep_through(7 * 3600 + 12 * 60, 55.5)
+        self.assertIsNone(log["pending"])
+        self.assertFalse(log["waiting"])
+        record = log["sleeps"][-1]
+        self.assertEqual(record["start"], T0)
+        self.assertEqual(record["end"], T0 + 7 * 3600 + 12 * 60)
+        self.assertEqual((record["from"], record["to"]), (80.0, 74.0))
+        self.assertEqual(record["power"], "battery")
+        self.assertEqual(record["kind"], "light")
+        self.assertIsNone(record["hibernatedAt"])
+        self.assertAlmostEqual(record["rate"], 6 / 7.2, places=2)
+        self.assertAlmostEqual(record["watts"], 4.5 / 7.2, delta=0.01)
+        # It is kept on disk, written whole.
+        self.assertEqual(json.loads(self.log.read_text(encoding="utf-8"))["sleeps"], log["sleeps"])
+
+    def test_the_note_going_in_is_on_disk_before_the_sleep(self):
+        self.step("begin", T0)
+        pending = json.loads(self.log.read_text(encoding="utf-8"))["pending"]
+        self.assertEqual(pending["start"], T0)
+        self.assertEqual(pending["boot"], "first-boot")
+        self.assertEqual(pending["percent"], 80.0)
+        self.assertIs(pending["onBattery"], True)
+
+    def test_a_battery_that_has_not_moved_yet_is_asked_again(self):
+        self.step("begin", T0)
+        self.set_journal(slept("suspend", T0 + 2, T0 + 3 * 3600))
+        self.step("wake", T0 + 3 * 3600)
+        waiting = self.step("end", T0 + 3 * 3600 + 10)
+        self.assertTrue(waiting["waiting"])
+        self.assertIsNotNone(waiting["pending"])
+        self.assertEqual(waiting["sleeps"], [])
+        self.set_energy(58.5)
+        record = self.step("end", T0 + 3 * 3600 + 30)["sleeps"][-1]
+        self.assertEqual(record["to"], 78.0)
+        self.assertEqual(record["end"], T0 + 3 * 3600)
+
+    def test_the_last_try_takes_the_reading_as_it_is(self):
+        self.step("begin", T0)
+        self.step("wake", T0 + 3 * 3600)
+        log = self.step("end", T0 + 3 * 3600 + 60, "--final")
+        self.assertFalse(log["waiting"])
+        self.assertEqual(log["sleeps"][-1]["to"], 80.0)
+
+    def test_a_short_sleep_is_kept_without_a_rate(self):
+        record = self.sleep_through(12 * 60, 59.9)["sleeps"][-1]
+        self.assertEqual(record["from"], 80.0)
+        self.assertAlmostEqual(record["to"], 79.87, places=2)
+        self.assertIsNone(record["rate"])
+        self.assertIsNone(record["watts"])
+
+    def test_a_charger_plugged_in_during_the_sleep_is_marked_and_gets_no_rate(self):
+        self.step("begin", T0)
+        self.set_charger(True)
+        self.step("wake", T0 + 5 * 3600)
+        self.set_energy(70.0)
+        record = self.step("end", T0 + 5 * 3600 + 10)["sleeps"][-1]
+        self.assertEqual(record["power"], "plugged-in")
+        self.assertIsNone(record["rate"])
+
+    def test_a_charger_pulled_during_the_sleep_is_marked(self):
+        self.set_charger(True)
+        self.step("begin", T0)
+        self.set_charger(False)
+        self.step("wake", T0 + 5 * 3600)
+        self.assertEqual(self.step("end", T0 + 5 * 3600 + 10)["sleeps"][-1]["power"], "unplugged")
+
+    def test_a_level_that_rose_on_battery_had_a_charger_in_for_a_while(self):
+        record = self.sleep_through(5 * 3600, 66.0)["sleeps"][-1]
+        self.assertEqual(record["power"], "mixed")
+        self.assertIsNone(record["rate"])
+
+    def test_plugged_in_throughout(self):
+        self.set_charger(True)
+        record = self.sleep_through(5 * 3600, 60.0)["sleeps"][-1]
+        self.assertEqual(record["power"], "ac")
+        self.assertIsNone(record["rate"])
+
+    def test_charger_plugged_in_right_after_waking_still_counts_as_battery(self):
+        self.step("begin", T0)
+        self.step("wake", T0 + 5 * 3600)
+        self.set_charger(True)
+        self.set_energy(56.0)
+        self.assertEqual(self.step("end", T0 + 5 * 3600 + 10)["sleeps"][-1]["power"], "battery")
+
+    def test_suspend_then_hibernate_says_when_it_hibernated(self):
+        journal = slept("suspend", T0 + 2, T0 + 2 * 3600) + slept("hibernate", T0 + 2 * 3600 + 5, T0 + 8 * 3600 - 1)
+        record = self.sleep_through(8 * 3600, 57.0, journal)["sleeps"][-1]
+        self.assertEqual(record["kind"], "both")
+        self.assertEqual(record["hibernatedAt"], T0 + 2 * 3600 + 5)
+
+    def test_a_hibernation_that_failed_and_suspended_again_was_light_sleep(self):
+        journal = (slept("suspend", T0 + 2, T0 + 3600) + slept("hibernate", T0 + 3605, T0 + 3610, "Device or resource busy")
+                   + slept("suspend", T0 + 3612, T0 + 5 * 3600 - 1))
+        record = self.sleep_through(5 * 3600, 57.0, journal)["sleeps"][-1]
+        self.assertEqual(record["kind"], "light")
+        self.assertIsNone(record["hibernatedAt"])
+
+    def test_a_plain_hibernation(self):
+        record = self.sleep_through(6 * 3600, 59.9, slept("hibernate", T0 + 3, T0 + 6 * 3600 - 1))["sleeps"][-1]
+        self.assertEqual(record["kind"], "hibernate")
+        self.assertIsNone(record["hibernatedAt"])
+
+    def test_without_the_journal_how_it_slept_is_unknown(self):
+        record = self.sleep_through(6 * 3600, 56.0, [])["sleeps"][-1]
+        self.assertEqual(record["kind"], "unknown")
+        self.assertIsNotNone(record["rate"])
+
+    def test_messages_from_another_sleep_do_not_count(self):
+        journal = slept("hibernate", T0 - 3600, T0 - 600) + slept("suspend", T0 + 2, T0 + 3 * 3600 - 1)
+        self.assertEqual(self.sleep_through(3 * 3600, 58.0, journal)["sleeps"][-1]["kind"], "light")
+
+    def test_a_sleep_that_failed_is_not_kept(self):
+        log = self.sleep_through(4, 60.0, slept("suspend", T0 + 1, T0 + 3, "Device or resource busy"))
+        self.assertEqual(log["sleeps"], [])
+        self.assertIsNone(log["pending"])
+
+    def test_without_a_battery_no_sleep_is_kept(self):
+        for name in ("energy_now", "energy_full", "present", "type"):
+            (self.battery / name).unlink()
+        log = self.sleep_through(3 * 3600, 60.0)
+        self.assertEqual(log["sleeps"], [])
+
+    def test_charge_counters_work_without_energy_counters(self):
+        (self.battery / "energy_now").unlink()
+        (self.battery / "energy_full").unlink()
+        (self.battery / "charge_full").write_text("5000000\n", encoding="utf-8")
+        (self.battery / "charge_now").write_text("4000000\n", encoding="utf-8")
+        self.step("begin", T0)
+        self.set_journal(slept("suspend", T0 + 2, T0 + 4 * 3600 - 1))
+        self.step("wake", T0 + 4 * 3600)
+        (self.battery / "charge_now").write_text("3800000\n", encoding="utf-8")
+        record = self.step("end", T0 + 4 * 3600 + 10)["sleeps"][-1]
+        self.assertEqual((record["from"], record["to"]), (80.0, 76.0))
+        self.assertEqual(record["rate"], 1.0)
+        self.assertIsNone(record["watts"])
+
+    def test_the_history_keeps_the_last_twenty(self):
+        self.log.parent.mkdir(parents=True)
+        old = [{"start": T0 - 86400 * (30 - n), "end": T0 - 86400 * (30 - n) + 3600, "from": 80.0, "to": 79.0,
+                "power": "battery", "kind": "light", "hibernatedAt": None, "rate": 1.0, "watts": 0.75}
+               for n in range(20)]
+        self.log.write_text(json.dumps({"version": 1, "pending": None, "sleeps": old}), encoding="utf-8")
+        sleeps = self.sleep_through(3600, 59.0)["sleeps"]
+        self.assertEqual(len(sleeps), 20)
+        self.assertEqual(sleeps[0], old[1])
+        self.assertEqual(sleeps[-1]["start"], T0)
+
+    def test_a_damaged_state_file_starts_over(self):
+        self.log.parent.mkdir(parents=True)
+        self.log.write_text("{not json", encoding="utf-8")
+        self.assertEqual(len(self.sleep_through(3600, 59.0)["sleeps"]), 1)
+
+    def test_a_wake_up_the_service_missed_is_kept_without_the_level_after(self):
+        self.step("begin", T0)
+        self.set_journal(slept("suspend", T0 + 2, T0 + 2 * 3600))
+        log = self.step("begin", T0 + 3 * 3600)
+        self.assertEqual(log["pending"]["start"], T0 + 3 * 3600)
+        record = log["sleeps"][-1]
+        self.assertEqual(record["end"], T0 + 2 * 3600)
+        self.assertEqual(record["kind"], "light")
+        self.assertIsNone(record["to"])
+        self.assertIsNone(record["rate"])
+
+    def test_a_sleep_the_computer_never_woke_from(self):
+        self.step("begin", T0)
+        self.boot.write_text("second-boot\n", encoding="utf-8")
+        log = self.step("recover", T0 + 9 * 3600)
+        self.assertIsNone(log["pending"])
+        record = log["sleeps"][-1]
+        self.assertEqual(record["kind"], "no-resume")
+        self.assertEqual(record["from"], 80.0)
+        self.assertIsNone(record["end"])
+        self.assertIsNone(record["rate"])
+
+    def test_a_shell_that_restarted_right_after_waking_still_reads_the_battery(self):
+        self.step("begin", T0)
+        self.set_journal(slept("suspend", T0 + 2, T0 + 4 * 3600 - 1))
+        self.step("wake", T0 + 4 * 3600)
+        self.set_energy(57.0)
+        record = self.step("recover", T0 + 4 * 3600 + 30)["sleeps"][-1]
+        self.assertEqual(record["to"], 76.0)
+        self.assertIsNotNone(record["rate"])
+
+    def test_a_shell_that_restarted_long_after_keeps_the_sleep_without_the_level_after(self):
+        self.step("begin", T0)
+        self.set_journal(slept("suspend", T0 + 2, T0 + 4 * 3600 - 1))
+        self.set_energy(40.0)
+        record = self.step("recover", T0 + 9 * 3600)["sleeps"][-1]
+        self.assertEqual(record["end"], T0 + 4 * 3600 - 1)
+        self.assertIsNone(record["to"])
+        self.assertEqual(record["power"], "unknown")
+
+    def test_recover_with_nothing_pending_changes_nothing(self):
+        self.assertEqual(self.step("recover", T0), {"version": 1, "pending": None, "sleeps": []})
+        self.assertFalse(self.log.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
