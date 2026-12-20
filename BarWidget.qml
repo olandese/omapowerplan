@@ -378,11 +378,21 @@ Panel {
     if (service && profile) service.overrideProfile(profile)
   }
 
+  // A middle- or right-click on the icon changes something without opening
+  // the panel, so Omarchy's on-screen display says what changed, as its audio
+  // panel does for the volume.
+  function showOsd(icon, message) {
+    if (!root.bar || !root.bar.shell || typeof root.bar.shell.summon !== "function") return
+    root.bar.shell.summon("omarchy.osd", JSON.stringify({ icon: icon, message: message }))
+  }
+
   function cycleProfile() {
     var names = root.profileChoices
     if (!service || names.length === 0) return
     var next = names[(names.indexOf(service.activeProfile) + 1) % names.length]
-    setActiveProfile(next)
+    if (!service.overrideProfile(next)) return
+    showOsd(PowerModel.profileIcon(next), PowerModel.profileOsdMessage(next, service.planProfile,
+      batteryPresent ? powerSource : "default", root.tr))
   }
 
   function cellOptions(key, column) {
@@ -752,7 +762,9 @@ Panel {
   function toggleTopUpOnce() { setChargeLimit(toppingUpOnce ? "on" : "once") }
 
   function togglePercentage() {
-    saveSettings({ showPercentage: !root.showPercentage })
+    var shown = !root.showPercentage
+    saveSettings({ showPercentage: shown })
+    showOsd(root.batteryIcon(), tr(shown ? "omapowerplan.osd.percentageShown" : "omapowerplan.osd.percentageHidden"))
   }
 
   onOpenedChanged: {

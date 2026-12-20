@@ -326,3 +326,24 @@ test("the root step refuses values it was not built for, and changes nothing", (
   assert.deepEqual(fs.readdirSync(s.dir), ["90-sandman.conf"]);
   assert.equal(s.run(String(model.maxTimeoutSeconds), "yes").status, 0);
 });
+
+const powerModelSource = fs.readFileSync(new URL("../PowerModel.js", `file://${__dirname}/`), "utf8");
+const powerModel = {};
+vm.createContext(powerModel);
+vm.runInContext(powerModelSource, powerModel);
+const english = JSON.parse(fs.readFileSync(new URL("../i18n/en.json", `file://${__dirname}/`), "utf8"));
+const tr = (key) => english[key] ?? key;
+
+test("the profile OSD names the profile, and while it is not the plan's, when the plan takes over", () => {
+  assert.equal(powerModel.profileOsdMessage("performance", "performance", "ac", tr), "Performance");
+  assert.equal(powerModel.profileOsdMessage("power-saver", "performance", "ac", tr), "Power-saver until you unplug");
+  assert.equal(powerModel.profileOsdMessage("performance", "balanced", "battery", tr), "Performance until you plug in");
+  // Without a battery the source never changes, so nothing takes over.
+  assert.equal(powerModel.profileOsdMessage("balanced", "performance", "default", tr), "Balanced");
+  assert.equal(powerModel.profileOsdMessage("balanced", "", "battery", tr), "Balanced");
+});
+
+test("the percentage OSD has a message for each state", () => {
+  assert.equal(tr("omapowerplan.osd.percentageShown"), "Battery percentage shown");
+  assert.equal(tr("omapowerplan.osd.percentageHidden"), "Battery percentage hidden");
+});

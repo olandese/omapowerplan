@@ -101,6 +101,17 @@ function modeLabel(device, onBattery, states, tr, rateFresh, limitState) {
 // omarchy-battery-status --shell answers in plain digits with the unit
 // attached ("13.1W", "75-80%"); the panel writes each number in the
 // language's digits and decimal separator, keeping its decimals and unit.
+// What the on-screen display says when a middle-click on the bar icon picks
+// the next profile: its name, and, while it differs from the plan's profile
+// for the source in use, when the plan takes over again. source is "battery",
+// "ac", or "default" for a computer without a battery, which never switches.
+function profileOsdMessage(profile, planProfile, source, tr) {
+  var label = profileLabel(profile, tr)
+  if (typeof tr !== "function" || !planProfile || profile === planProfile) return label
+  if (source !== "battery" && source !== "ac") return label
+  return tr("omapowerplan.osd.profileUntil." + source).replace("%1", label)
+}
+
 function localizeReading(raw, fmt) {
   var f = typeof fmt === "function" ? fmt : function(v, d) { return d === undefined ? String(v) : Number(v).toFixed(d) }
   return String(raw === undefined || raw === null ? "" : raw).replace(/\d+(?:\.\d+)?/g, function(number) {
@@ -237,6 +248,7 @@ if (typeof module !== "undefined") {
     batteryIcon: batteryIcon,
     modeLabel: modeLabel,
     profileLabel: profileLabel,
+    profileOsdMessage: profileOsdMessage,
     localizeReading: localizeReading,
     chargeLimitFraction: chargeLimitFraction,
     chargeLimitLabel: chargeLimitLabel,

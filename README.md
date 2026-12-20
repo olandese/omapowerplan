@@ -73,6 +73,10 @@ The icon shows the charge, and a bolt while charging.
 | Middle-click | Steps to the next power profile, without opening the panel  |
 | Right-click  | Shows or hides the percentage beside the icon               |
 
+A middle- or right-click says what it changed on Omarchy's on-screen display:
+the profile it picked, and until when if the plan uses another one
+("Power-saver until you unplug"), or "Battery percentage shown" or "hidden".
+
 To open the panel from a key instead, bind
 `omarchy-shell olandese.omapowerplan.panel toggle` in your Hyprland bindings.
 
