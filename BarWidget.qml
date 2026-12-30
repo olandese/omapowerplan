@@ -115,6 +115,9 @@ Panel {
   // on/off (UPower's "firmware" mode), or it does not see a limit at all.
   property var kernelLimit: ({})
   readonly property int firmwareLimitEnd: Number(root.kernelLimit.end) > 0 ? Number(root.kernelLimit.end) : 0
+  // What the battery really holds, from the kernel, when UPower's target
+  // disagrees with the driver (see PowerModel.effectiveChargeLimit).
+  readonly property var displayBatteryInfo: PowerModel.effectiveChargeLimit(root.batteryInfo, root.kernelLimit)
   readonly property bool showFirmwareLimit: root.firmwareLimitEnd > 0 && root.batteryInfo.limit_mode !== "threshold"
   readonly property string firmwareLimitText: {
     if (!root.showFirmwareLimit) return ""
@@ -159,13 +162,13 @@ Panel {
     var end = root.chargeLimitFraction > 0 ? Commons.I18n.formatNumber(Math.round(root.chargeLimitFraction * 100)) + "%" : ""
     if (state === "on" && end === "") return ""
     if (state !== "on") return root.tr("omapowerplan.limit.threshold." + state)
-    var start = PowerModel.chargeLimitStart(root.batteryInfo)
+    var start = PowerModel.chargeLimitStart(root.displayBatteryInfo)
     return start > 0
       ? root.tr("omapowerplan.limit.threshold.onRange").arg(end).arg(Commons.I18n.formatNumber(start) + "%")
       : root.tr("omapowerplan.limit.threshold.on").arg(end)
   }
-  readonly property real chargeLimitFraction: PowerModel.chargeLimitFraction(root.batteryInfo)
-  readonly property string chargeLimitLabel: PowerModel.chargeLimitLabel(root.batteryInfo, root.tr, Commons.I18n.formatNumber)
+  readonly property real chargeLimitFraction: PowerModel.chargeLimitFraction(root.displayBatteryInfo)
+  readonly property string chargeLimitLabel: PowerModel.chargeLimitLabel(root.displayBatteryInfo, root.tr, Commons.I18n.formatNumber)
   readonly property bool showTopUpButton: root.limitSwitchShown && root.chargeLimitSupported && root.chargeLimitEnabled
   readonly property bool toppingUpOnce: root.chargeLimitSupported && root.activeChargeLimit === "once"
   readonly property string sleepShort: PowerModel.formatSleepShort(root.batteryInfo, Commons.I18n.formatNumber)
@@ -744,7 +747,7 @@ Panel {
     var end = 0, start = 0
     if (limitKind === "threshold") {
       end = Math.round(chargeLimitFraction * 100)
-      start = PowerModel.chargeLimitStart(batteryInfo)
+      start = PowerModel.chargeLimitStart(displayBatteryInfo)
     } else if (limitKind === "kernel") {
       end = firmwareLimitEnd
       start = Number(kernelLimit.start) || 0

@@ -129,6 +129,28 @@ function profileLabel(name, tr) {
   return value.charAt(0).toUpperCase() + value.slice(1)
 }
 
+// UPower's hwdb defaults (CHARGE_LIMIT=75,80) can ask for more than the driver
+// will hold: on some ThinkPads thinkpad_acpi accepts only 75/75%, so UPower
+// reports an 80% end while sysfs holds 75%. Where the kernel reports a
+// percentage limit, that is the ground truth for what the panel shows, even
+// when UPower owns the switch. Returns batteryInfo unchanged when it agrees.
+function effectiveChargeLimit(batteryInfo, kernelLimit) {
+  var info = batteryInfo || {}
+  var limit = kernelLimit || {}
+  var end = Number(limit.end)
+  if (!(end > 0 && end < 100) || info.limit_mode !== "threshold") return info
+  var start = Number(limit.start)
+  var kernelStart = start > 0 && start < end ? start : 0
+  var shownEnd = Number(info.limit_end) || 0
+  var shownStart = Number(info.limit_start) || 0
+  if (shownEnd === end && (shownStart === kernelStart || (shownStart >= end && kernelStart === 0))) return info
+  var corrected = {}
+  for (var key in info) corrected[key] = info[key]
+  corrected.limit_end = String(end)
+  corrected.limit_start = String(kernelStart)
+  return corrected
+}
+
 function chargeLimitFraction(batteryInfo) {
   var info = batteryInfo || {}
   if (info.limit_mode === "firmware") return 0
@@ -364,6 +386,7 @@ if (typeof module !== "undefined") {
     profileLabel: profileLabel,
     profileOsdMessage: profileOsdMessage,
     localizeReading: localizeReading,
+    effectiveChargeLimit: effectiveChargeLimit,
     chargeLimitFraction: chargeLimitFraction,
     chargeLimitLabel: chargeLimitLabel,
     highRuleNote: highRuleNote,
